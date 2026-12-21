@@ -16,15 +16,14 @@ repo-map walks a repository, sends each eligible file to an [OpenRouter](https:/
 Each file gets a description, the one thing a contributor is most likely to get wrong, a maintenance flag, an architectural role, its critical dependencies, and a refactoring suggestion or security note when one applies. An entry from [`examples/example.md`](examples/example.md), which is repo-map run on itself:
 
 ```text
-├── main.py (Python)
-│   ├── Description: Console-script entrypoint exposing run_main(), which sets up logging, lazily imports RepoMapApp, runs it under asyncio.run, and maps outcomes to exit codes: the app's status, 1 for config or unexpected errors, 130 for Ctrl-C.
-│   ├── Developer Consideration: The RepoMapApp import inside run_main() is deliberately deferred: importing repo_map.cli_handler builds the settings singleton and rate limiter, so a bad API_SEMAPHORE_LIMIT raises ValueError there. Moving it to module scope puts that failure outside the handler.
+├── config.py (Python)
+│   ├── Description: Defines the pydantic-settings `Settings` class (OpenRouter API key, model name, `api_semaphore_limit`) and a module-level `settings` singleton built by `load_settings()`. Also holds the fixed OpenRouter URL, referer and app-name constants, and `ConfigurationError`.
+│   ├── Developer Consideration: `settings = load_settings()` runs at import time, so any module importing `repo_map.config` fails with `ConfigurationError` on bad env values. Also, `.env` is resolved against the current working directory, and the endpoint constants are deliberately kept off `Settings`; do not move them there.
 │   ├── Maintenance Flag: Stable
-│   ├── Architectural Role: Entrypoint
+│   ├── Architectural Role: Configuration
 │   ├── Critical Dependencies:
-│   ├──   - repo_map.cli_handler: Provides RepoMapApp, whose async run() does the work and returns the exit status.
-│   ├──   - repo_map.logging_utils: setup_logging() must run before anything else so errors are logged.
-│   └──   - asyncio: asyncio.run drives the async RepoMapApp.run() coroutine.
+│   ├──   - pydantic_settings: BaseSettings and SettingsConfigDict load fields from environment variables and the `.env` file.
+│   └──   - pydantic: Field enforces the ge=1 bound on api_semaphore_limit; ValidationError is translated into ConfigurationError.
 ```
 
 ## Getting started
@@ -52,7 +51,7 @@ Settings come from the environment, or from a `.env` file in the directory you r
 | Variable | Required | Default | Purpose |
 |:---|:---|:---|:---|
 | `OPENROUTER_API_KEY` | Yes, except for `--dry-run` | | OpenRouter API key |
-| `OPENROUTER_MODEL_NAME` | No | `anthropic/claude-sonnet-5.5` | Any OpenRouter model ID |
+| `OPENROUTER_MODEL_NAME` | No | `anthropic/claude-sonnet-5.6` | Any OpenRouter model ID |
 | `API_SEMAPHORE_LIMIT` | No | `3` | Concurrent API calls |
 
 ## Usage
@@ -64,13 +63,15 @@ repo-map /path/to/repository [-y] [--dry-run] [--model MODEL] [--concurrency N]
 | Option | Purpose |
 |:---|:---|
 | `-y`, `--yes` | Skip the upload confirmation; the upload summary is still logged |
-| `--dry-run` | Print the upload summary and one `<bytes>\t<path>` line per file the run would send, then exit. Sends nothing, writes nothing, and needs no API key |
+| `--dry-run` | Print the upload summary and one `<bytes>\t<path>` line per file the run would send, then exit. Sends nothing, writes nothing, and needs no API key. Control characters in a path, and any the output's encoding lacks, are escaped |
 | `--model MODEL` | Override `OPENROUTER_MODEL_NAME` for this run |
 | `--concurrency N` | Override `API_SEMAPHORE_LIMIT` for this run |
 
-The exit status is 0 when every pending file was analyzed and the report was written. It is 1 when a file stays unanalyzed (the report is still written, and a rerun retries only those files), when OpenRouter rejects the key, the account's credit, or the model (the run stops at the first such error), or on any other error, and 130 on Ctrl-C.
+The exit status is 0 when every pending file was analyzed and the report was written. It is 1 when a file stays unanalyzed (the report is still written, and a rerun retries only those files), when OpenRouter rejects the key, the account's credit, or the model (the run stops at the first such error), or on any other error, and 130 on Ctrl-C, at the prompt or later.
 
-Once you approve a run, it writes three files into the target repository; a declined prompt or `--dry-run` writes nothing. Add them to its ignore rules if you don't want them committed.
+Log messages, progress, and the console tree go to stderr. Stdout carries only the confirmation prompt and the `--dry-run` listing, so the listing can be piped or redirected.
+
+Once you approve a run, it writes three files into the target repository; a declined prompt or `--dry-run` writes nothing. Add them to its ignore rules if you don't want them committed. If one of these names is already a symbolic link, or anything else but a regular file, repo-map reports it and leaves it alone.
 
 | File | Contents |
 |:---|:---|
@@ -78,13 +79,13 @@ Once you approve a run, it writes three files into the target repository; a decl
 | `.repo-map-cache.db` | Cached analyses, keyed by repository-relative path |
 | `.repo_map_structure.json` | The scanned structure, before analysis |
 
-A cached analysis is reused while the file's SHA-256 hash, the model, and repo-map's analysis contract all still match. Editing a file, switching `--model`, or upgrading to a release with a revised prompt triggers re-analysis. Each run prunes entries for files it no longer finds, and the cache stays valid when the repository is renamed or cloned elsewhere.
+A cached analysis is reused while the file's SHA-256 hash, the model, and repo-map's analysis contract all still match. Editing a file, switching `--model`, or upgrading to a release with a revised prompt triggers re-analysis. Each run prunes entries for files it no longer finds, and the cache stays valid when the repository is renamed or cloned elsewhere. A cache file that repo-map can't have written stops the run with a message that names it.
 
 ## What gets sent
 
 Each request carries the repository's file and directory names, short descriptions of the files the target imports or shares a directory with, and **the full text of the target file**. The confirmation prompt states how many files and how many KiB of source this run sends, and `--dry-run` lists them. Review them before approving a run, and don't analyze secrets or source you aren't authorized to share with OpenRouter. When the model supports structured outputs, repo-map asks for a strict JSON schema; that capability check is one keyless request to OpenRouter's model list, made after you approve the run.
 
-A file's source is sent only if it is a regular file (symlinks are never followed) in a supported text format, at most 64 KiB, valid UTF-8, free of NUL bytes, and free of a PEM private-key header. Binary and media formats are never sent. The private-key check reads the content, so no ignore rule can bring such a file back.
+A file's source is sent only if it is a regular file (symlinks are never followed) in a supported text format, at most 64 KiB, valid UTF-8, free of NUL bytes, and free of a PEM private-key header, whether plain or base64-encoded as in a Kubernetes Secret or kubeconfig. Binary and media formats are never sent. The private-key check reads the content, so no ignore rule can bring such a file back.
 
 repo-map skips these paths by default, then applies the target's Git ignore rules: its root `.gitignore`, the `.gitignore` in every directory it walks, and `.git/info/exclude`. When the target sits inside a larger Git work tree, the `.gitignore` files from that work tree's top down to the target apply as well. Your global excludes file (`core.excludesFile`) is not read, so the result depends on the repository alone. An excluded directory is not traversed, so nothing inside it is read or sent.
 
