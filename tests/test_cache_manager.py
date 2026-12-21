@@ -290,3 +290,118 @@ def test_snapshot_of_a_corrupt_cache_raises_the_same_actionable_error(
     message = str(failure.value)
     assert str(tmp_path / CACHE_FILE_NAME) in message
     assert "clean rebuild" in message
+
+
+@pytest.mark.parametrize("open_cache", [load_cache, load_cache_snapshot])
+@pytest.mark.parametrize("target_exists", [True, False])
+def test_a_symlinked_cache_file_is_refused_and_its_target_untouched(
+    tmp_path, open_cache, target_exists: bool
+) -> None:
+    """A repository can ship the cache's name as a link out of itself."""
+    repository = tmp_path / "repo"
+    repository.mkdir()
+    outside = tmp_path / "outside.db"
+    if target_exists:
+        outside.write_bytes(b"")
+    (repository / CACHE_FILE_NAME).symlink_to(outside)
+
+    with pytest.raises(CacheError, match="symbolic link"):
+        open_cache(str(repository))
+
+    assert outside.exists() is target_exists
+    assert not target_exists or outside.read_bytes() == b""
+
+
+def test_a_key_for_a_name_that_is_not_utf8_can_be_stored(tmp_path) -> None:
+    """Linux allows such names; Python spells their bytes as lone surrogates."""
+    key = relative_cache_key("/repo", "/repo/caf\udce9.py")
+    connection = load_cache(str(tmp_path))
+
+    connection.execute("INSERT INTO cache (path, hash) VALUES (?, ?)", (key, "h"))
+    stored = connection.execute("SELECT path FROM cache").fetchall()
+    connection.close()
+
+    assert stored == [("caf\\udce9.py",)]
+
+
+@pytest.mark.parametrize("open_cache", [load_cache, load_cache_snapshot])
+@pytest.mark.parametrize(
+    "schema",
+    [
+        pytest.param(
+            """
+            CREATE VIEW cache (path, hash, description) AS
+            WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n)
+            SELECT x, x, x FROM n WHERE x < 0
+            """,
+            id="endless-view",
+        ),
+        pytest.param(
+            """
+            CREATE TABLE cache (path TEXT PRIMARY KEY, hash TEXT, description TEXT);
+            CREATE TRIGGER t AFTER INSERT ON cache BEGIN DELETE FROM cache; END
+            """,
+            id="trigger",
+        ),
+        pytest.param("CREATE TABLE cache (path TEXT PRIMARY KEY)", id="no-hash"),
+        pytest.param(
+            "CREATE TABLE cache (path TEXT, hash TEXT, description TEXT)",
+            id="unindexed-path",
+        ),
+        pytest.param(
+            """
+            CREATE TABLE cache (
+                path TEXT PRIMARY KEY, description TEXT, hash TEXT AS (hex(path))
+            )
+            """,
+            id="computed-column",
+        ),
+    ],
+)
+def test_a_schema_repo_map_never_wrote_is_refused_before_it_is_queried(
+    tmp_path, open_cache, schema: str
+) -> None:
+    """The repository can ship this file, and a view can run a query without end."""
+    connection = sqlite3.connect(tmp_path / CACHE_FILE_NAME)
+    connection.executescript(schema)
+    connection.close()
+
+    with pytest.raises(CacheError, match="clean rebuild"):
+        open_cache(str(tmp_path))
+
+
+@pytest.mark.parametrize("open_cache", [load_cache, load_cache_snapshot])
+def test_a_named_pipe_in_place_of_the_cache_is_refused(tmp_path, open_cache) -> None:
+    os.mkfifo(tmp_path / CACHE_FILE_NAME)
+
+    with pytest.raises(CacheError, match="not a regular file"):
+        open_cache(str(tmp_path))
+
+
+def test_snapshot_of_a_wal_mode_cache_leaves_no_files_beside_it(tmp_path) -> None:
+    _seed_legacy_cache(tmp_path)
+    connection = sqlite3.connect(tmp_path / CACHE_FILE_NAME)
+    connection.execute("PRAGMA journal_mode = WAL")
+    connection.close()
+
+    snapshot = load_cache_snapshot(str(tmp_path))
+    rows = snapshot.execute("SELECT path FROM cache").fetchall()
+    snapshot.close()
+
+    assert rows == [("mod.py",)]
+    assert [path.name for path in tmp_path.iterdir()] == [CACHE_FILE_NAME]
+
+
+@pytest.mark.parametrize("open_cache", [load_cache, load_cache_snapshot])
+def test_stored_text_that_is_not_utf8_is_read_escaped(tmp_path, open_cache) -> None:
+    _seed_legacy_cache(tmp_path)
+    connection = sqlite3.connect(tmp_path / CACHE_FILE_NAME)
+    connection.execute("UPDATE cache SET description = CAST(X'61FF' AS TEXT)")
+    connection.commit()
+    connection.close()
+
+    cache = open_cache(str(tmp_path))
+    rows = cache.execute("SELECT description FROM cache").fetchall()
+    cache.close()
+
+    assert rows == [("a\\xff",)]

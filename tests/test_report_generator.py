@@ -1,7 +1,6 @@
 """Tests for console and Markdown tree rendering."""
 
 import json
-import time
 from typing import Any
 
 import pytest
@@ -50,15 +49,14 @@ def _wide_fixture(groups: int) -> list[dict[str, Any]]:
     return structure
 
 
-def _elapsed(structure: list[dict[str, Any]], runs: int = 3) -> float:
-    """Return the fastest wall-clock time of a full render of ``structure``."""
-    best = float("inf")
-    for _ in range(runs):
-        start = time.perf_counter()
-        for _line in format_tree_lines(structure):
-            pass
-        best = min(best, time.perf_counter() - start)
-    return best
+class _CountedReads(list[dict[str, Any]]):
+    """A structure that counts how often an entry is looked up by position."""
+
+    reads = 0
+
+    def __getitem__(self, index: Any) -> Any:
+        self.reads += 1
+        return super().__getitem__(index)
 
 
 def test_format_tree_lines_renders_metadata() -> None:
@@ -362,8 +360,73 @@ def test_save_report_files(tmp_path) -> None:
 
 def test_format_tree_lines_scales_linearly() -> None:
     """Quadrupling the entry count must not quadruple the per-entry cost."""
-    small = _elapsed(_wide_fixture(100))
-    large = _elapsed(_wide_fixture(400))
+    small, large = _CountedReads(_wide_fixture(100)), _CountedReads(_wide_fixture(400))
+
+    assert len(list(format_tree_lines(small))) == 600
+    assert len(list(format_tree_lines(large))) == 2_400
 
     # Linear growth lands near 4x, quadratic near 16x; 8x is the midpoint.
-    assert large < small * 8
+    assert large.reads < small.reads * 8
+
+
+def test_a_crafted_file_name_stays_inside_the_report_block(tmp_path) -> None:
+    structure = [
+        _directory("d\n```\n# injected", 0),
+        _file("a\x1b[2K\n```.py", 1),
+        _file("caf\udce9.py", 0),
+    ]
+    markdown_path = tmp_path / "report.md"
+
+    save_markdown_map(structure, "/repo", str(markdown_path))
+
+    assert markdown_path.read_text(encoding="utf-8").splitlines()[2:-1] == [
+        "```markdown",
+        "/ (repo)",
+        "├── d\\n```\\n# injected/",
+        "│   └── a\\x1b[2K\\n```.py (Python)",
+        "└── caf\\udce9.py (Python)",
+        "└────────────── ",
+    ]
+
+
+def test_control_characters_in_model_text_are_escaped() -> None:
+    """A cached row is repository content too, closed fields included."""
+    structure = [
+        _file(
+            "mod.py",
+            0,
+            description="Clears \x1b[2J the screen",
+            maintenance_flag="Stable\n```",
+            architectural_role="Utility\n```",
+        )
+    ]
+
+    assert list(format_tree_lines(structure)) == [
+        "└── mod.py (Python)",
+        "    ├── Description: Clears \\x1b[2J the screen",
+        "    ├── Maintenance Flag: Stable ` ` `",
+        "    └── Architectural Role: Utility ` ` `",
+    ]
+
+
+def test_a_symlinked_output_path_is_never_written_through(tmp_path, caplog) -> None:
+    outside = tmp_path / "outside.txt"
+    outside.write_text("precious", encoding="utf-8")
+    link = tmp_path / "output"
+    link.symlink_to(outside)
+
+    with pytest.raises(OSError, match="symbolic link"):
+        save_markdown_map([_file("mod.py", 0)], str(tmp_path), str(link))
+    save_json_map([_file("mod.py", 0)], str(link))
+
+    assert outside.read_text(encoding="utf-8") == "precious"
+    assert "symbolic link" in caplog.text
+
+
+def test_the_scanned_directorys_own_name_is_escaped_in_the_report(tmp_path) -> None:
+    markdown_path = tmp_path / "report.md"
+
+    save_markdown_map([_file("mod.py", 0)], "/work/a\n```\nb", str(markdown_path))
+
+    lines = markdown_path.read_text(encoding="utf-8").splitlines()
+    assert lines[2:4] == ["```markdown", "/ (a\\n```\\nb)"]

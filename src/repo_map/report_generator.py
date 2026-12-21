@@ -7,6 +7,8 @@ import re
 from collections.abc import Generator
 from typing import Any
 
+from repo_map.untrusted import printable, require_regular_file
+
 logger = logging.getLogger(__name__)
 
 _FENCE_PATTERN = re.compile(r"`{3,}")
@@ -16,12 +18,13 @@ def _render_text(value: Any) -> str:
     """Flatten model-authored text into a single safe tree line.
 
     Collapses every whitespace run — newlines, carriage returns, and tabs
-    included — to one space, then spaces out any run of three or more
-    backticks so model output cannot close the Markdown report's own fence.
+    included — to one space, escapes what is left that is not printable, then
+    spaces out any run of three or more backticks so model output cannot close
+    the Markdown report's own fence.
     The caller's ``structure`` is never touched: only the rendered line is
     normalized, so the raw text still reaches the cache and the JSON map.
     """
-    collapsed = " ".join(str(value).split())
+    collapsed = printable(" ".join(str(value).split()))
     return _FENCE_PATTERN.sub(lambda match: " ".join(match.group()), collapsed)
 
 
@@ -47,12 +50,13 @@ def format_tree_lines(structure: list[dict[str, Any]]) -> Generator[str, None, N
         open_branches.append(not is_last)
 
         connector = "└── " if is_last else "├── "
+        name = printable(item["name"])
         if item["type"] == "directory":
-            yield f"{prefix}{connector}{item['name']}/"
+            yield f"{prefix}{connector}{name}/"
             continue
 
         language = item.get("language", "None")
-        yield f"{prefix}{connector}{item['name']} ({language})"
+        yield f"{prefix}{connector}{name} ({language})"
 
         details_prefix = prefix + ("    " if is_last else "│   ")
         detail_lines: list[str] = []
@@ -66,11 +70,13 @@ def format_tree_lines(structure: list[dict[str, Any]]) -> Generator[str, None, N
 
         maintenance_flag = item.get("maintenance_flag")
         if maintenance_flag and maintenance_flag != "Unknown":
-            detail_lines.append(f"Maintenance Flag: {maintenance_flag}")
+            detail_lines.append(f"Maintenance Flag: {_render_text(maintenance_flag)}")
 
         architectural_role = item.get("architectural_role")
         if architectural_role and architectural_role != "Unknown":
-            detail_lines.append(f"Architectural Role: {architectural_role}")
+            detail_lines.append(
+                f"Architectural Role: {_render_text(architectural_role)}"
+            )
 
         refactoring_suggestions = item.get("refactoring_suggestions")
         if refactoring_suggestions and refactoring_suggestions != "None":
@@ -115,10 +121,12 @@ def save_markdown_map(
     """Persist the repository map to a Markdown file.
 
     Raises:
-        OSError: The report could not be written. It is left to the caller,
+        OSError: The report could not be written, or its path is taken by
+            something other than a regular file. It is left to the caller,
             which decides what a missing report means for the run.
     """
-    repo_name = os.path.basename(os.path.abspath(repo_root))
+    require_regular_file(output_path)
+    repo_name = printable(os.path.basename(os.path.abspath(repo_root)))
     with open(output_path, "w", encoding="utf-8") as handle:
         handle.write("# Repository Map\n\n")
         handle.write("```markdown\n")
@@ -132,6 +140,7 @@ def save_markdown_map(
 def save_json_map(structure: list[dict[str, Any]], output_path: str) -> None:
     """Persist the raw structure to JSON."""
     try:
+        require_regular_file(output_path)
         with open(output_path, "w", encoding="utf-8") as handle:
             json.dump(structure, handle, indent=4)
         logger.info("Pre-enhancement structure saved to '%s'.", output_path)
