@@ -133,7 +133,7 @@ def test_defaults_apply_without_env_file_or_environment(scratch_cwd) -> None:
 
     assert settings.openrouter_api_key is None
     assert settings.has_api_key() is False
-    assert settings.openrouter_model_name == "anthropic/claude-sonnet-5.5"
+    assert settings.openrouter_model_name == "anthropic/claude-sonnet-5.6"
     assert settings.api_semaphore_limit == 3
 
 
@@ -199,7 +199,7 @@ def test_request_targets_the_built_in_openrouter_endpoint(
     assert captured["headers"] == {
         "Authorization": "Bearer sk-real-key",
         "HTTP-Referer": BUILT_IN_REFERER,
-        "X-Title": BUILT_IN_APP_NAME,
+        "X-OpenRouter-Title": BUILT_IN_APP_NAME,
     }
 
 
@@ -220,7 +220,7 @@ def test_planted_env_cannot_redirect_requests_or_rewrite_headers(
 
     assert captured["url"] == OPENROUTER_ENDPOINT
     assert captured["headers"]["HTTP-Referer"] == BUILT_IN_REFERER
-    assert captured["headers"]["X-Title"] == BUILT_IN_APP_NAME
+    assert captured["headers"]["X-OpenRouter-Title"] == BUILT_IN_APP_NAME
     assert captured["headers"]["Authorization"] == "Bearer sk-real-key"
 
 

@@ -10,6 +10,7 @@ import os
 import posixpath
 import re
 import ssl
+from collections.abc import Iterable, Iterator
 from enum import Enum
 from typing import Any
 from urllib.parse import quote
@@ -25,6 +26,7 @@ from repo_map.config import (
     settings,
 )
 from repo_map.file_scanner import load_source_snapshot
+from repo_map.untrusted import printable
 
 logger = logging.getLogger(__name__)
 
@@ -519,7 +521,7 @@ def _build_repository_layout(structure: list[dict[str, Any]]) -> str:
     lines = [header]
     lines.extend(
         "  " * item["level"]
-        + _printable(item["name"])
+        + printable(item["name"])
         + ("/" if item["type"] == "directory" else "")
         for item in entries[:MAX_LAYOUT_ENTRIES]
     )
@@ -541,7 +543,7 @@ def _build_user_prompt(
     part of the request.
     """
     root = _repository_root(structure)
-    target = _printable(_relative(file["path"], root))
+    target = printable(_relative(file["path"], root))
     tag = hashlib.sha256(source.encode("utf-8")).hexdigest()[:16]
 
     lines: list[str] = []
@@ -584,17 +586,17 @@ def _related_notes(
         for item in structure
         if item["type"] == "file" and item["path"] != file["path"]
     }
-    module_keys = {path: _module_keys(path) for path in others}
     related: dict[str, str] = {}
-    for name in file.get("imports") or []:
-        for path in _resolve_import(name, target_dir, module_keys):
-            related.setdefault(path, "imported")
+    for path in _imported_paths(file.get("imports") or [], target_dir, others):
+        related.setdefault(path, "imported")
+        if len(related) == MAX_RELATED_FILES:
+            break
     for path, item in others.items():
         if posixpath.dirname(path) == target_dir and item.get("description"):
             related.setdefault(path, "same directory")
 
     return [
-        f"- {_printable(path)} ({relation}): "
+        f"- {printable(path)} ({relation}): "
         f"{_note(others[path].get('description')) or 'no description yet'}"
         for path, relation in list(related.items())[:MAX_RELATED_FILES]
     ]
@@ -603,34 +605,66 @@ def _related_notes(
 _MODULE_SEPARATORS = re.compile(r"[./\\]+")
 
 
-def _resolve_import(name: str, target_dir: str, keys: dict[str, set[str]]) -> list[str]:
-    """Return the repository files an import names, nearest the target first.
+def _imported_paths(
+    names: Iterable[str], target_dir: str, paths: Iterable[str]
+) -> Iterator[str]:
+    """Yield the repository files a target's imports name, one import at a time.
 
-    ``keys`` maps each candidate file to its `_module_keys()`. A relative
-    specifier ("./x", "../y") resolves against the target's directory.
-    Anything else is read as a module path separated by ".", "/", or "\\",
-    and its longest prefix that ends some file's path, extension aside, names
-    that file: "repo_map.config.settings" finds "src/repo_map/config.py".
-    Third-party and standard-library names match nothing.
+    A relative specifier ("./x", "../y") resolves against the target's
+    directory. Anything else is read as a module path separated by ".", "/",
+    or "\\", and its longest prefix that ends some file's path, extension
+    aside, names that file: "repo_map.config.settings" finds
+    "src/repo_map/config.py". When several files match, only those nearest the
+    target count. Third-party and standard-library names match nothing.
+
+    The repository chooses both the names and the paths, so the paths are
+    indexed once, by just the endings the names ask for, rather than searched
+    once per name.
     """
-    if name.startswith(("./", "../")):
-        resolved = posixpath.normpath(posixpath.join(target_dir, name))
-        wanted = {resolved, posixpath.splitext(resolved)[0]}
-        return [path for path, path_keys in keys.items() if path_keys & wanted]
+    keys = [(path, key) for path in paths for key in _module_keys(path)]
+    deepest = max((key.count("/") + 1 for _, key in keys), default=0)
 
-    parts = [
-        part for part in _MODULE_SEPARATORS.split(name) if part not in ("", "@", "~")
-    ]
-    for end in range(len(parts), 0, -1):
-        suffix = "/".join(parts[:end])
-        matches = [
-            path
-            for path, path_keys in keys.items()
-            if any(key == suffix or key.endswith(f"/{suffix}") for key in path_keys)
-        ]
-        if matches:
-            return _nearest(matches, target_dir)
-    return []
+    # Every spelling of each import that would name a file, most specific first.
+    # A prefix with more parts than the deepest path cannot match one.
+    spellings: dict[str, list[str]] = {}
+    for name in names:
+        if name.startswith(("./", "../")):
+            resolved = posixpath.normpath(posixpath.join(target_dir, name))
+            spellings[name] = [resolved, posixpath.splitext(resolved)[0]]
+        else:
+            parts = [
+                part
+                for part in _MODULE_SEPARATORS.split(name)
+                if part not in ("", "@", "~")
+            ][:deepest]
+            spellings[name] = [
+                "/".join(parts[:end]) for end in range(len(parts), 0, -1)
+            ]
+
+    wanted = {spelling for group in spellings.values() for spelling in group}
+    whole: dict[str, dict[str, None]] = {}
+    endings: dict[str, dict[str, None]] = {}
+    for path, key in keys:
+        if key in wanted:
+            whole.setdefault(key, {})[path] = None
+        start = 0
+        while True:
+            if (ending := key[start:]) in wanted:
+                endings.setdefault(ending, {})[path] = None
+            start = key.find("/", start) + 1
+            if start == 0:
+                break
+
+    @functools.cache
+    def nearest(ending: str) -> list[str]:
+        return _nearest(list(endings[ending]), target_dir)
+
+    for name, group in spellings.items():
+        if name.startswith(("./", "../")):
+            for spelling in group:
+                yield from whole.get(spelling, ())
+        elif match := next((ending for ending in group if ending in endings), None):
+            yield from nearest(match)
 
 
 def _module_keys(path: str) -> set[str]:
@@ -668,11 +702,6 @@ def _relative(path: str, root: str) -> str:
     return os.path.relpath(path, root).replace(os.sep, "/") if root else path
 
 
-def _printable(text: str) -> str:
-    """Escape control characters, so a crafted name cannot break onto a new line."""
-    return "".join(char if char.isprintable() else ascii(char)[1:-1] for char in text)
-
-
 def _note(text: str | None) -> str:
     """Flatten a description to one line of at most ``MAX_NOTE_CHARS``."""
     flat = " ".join((text or "").split())
@@ -700,6 +729,13 @@ def parse_llm_response(content: str, file: dict[str, Any]) -> AnalysisOutcome:
             path,
             invalid_field,
         )
+        return AnalysisOutcome.FAILURE
+
+    try:
+        json.dumps(data, ensure_ascii=False).encode("utf-8")
+    except UnicodeEncodeError:
+        # Half of a surrogate pair: valid JSON, but the cache cannot store it.
+        logger.error("LLM response for %s holds text that is not valid Unicode", path)
         return AnalysisOutcome.FAILURE
 
     dependencies: dict[str, str] = {}
@@ -899,7 +935,7 @@ async def rate_limited_api_call(
         headers = {
             "Authorization": f"Bearer {settings.openrouter_api_key}",
             "HTTP-Referer": HTTP_REFERER,
-            "X-Title": APP_NAME,
+            "X-OpenRouter-Title": APP_NAME,
         }
         data = {
             "model": model,

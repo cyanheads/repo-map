@@ -5,6 +5,8 @@ import hashlib
 import json
 import logging
 import re
+import subprocess
+import sys
 
 import pytest
 from aiohttp import RequestInfo
@@ -353,6 +355,25 @@ def test_every_maintenance_flag_normalizes_to_itself_in_any_case(flag) -> None:
         assert llm_module._normalize_maintenance_flag(spelling) == flag
 
 
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"description": "Half a pair: \ud83d"},
+        {"critical_dependencies": [{"name": "os\ud83d", "reason": "Paths."}]},
+    ],
+)
+def test_a_reply_with_a_lone_surrogate_fails_without_touching_the_file(
+    overrides,
+) -> None:
+    """Valid JSON that the cache cannot store must fail its file, not the run."""
+    file = {"path": "/repo/mod.py"}
+
+    outcome = parse_llm_response(json.dumps(_valid_payload(**overrides)), file)
+
+    assert outcome is AnalysisOutcome.FAILURE
+    assert file == {"path": "/repo/mod.py"}
+
+
 def test_parse_llm_response_accepts_valid_trivial_result() -> None:
     file_data = {"path": "/repo/__init__.py"}
 
@@ -494,6 +515,54 @@ def test_related_notes_describe_imported_and_neighboring_files() -> None:
     assert "Unrelated tests." not in service_prompt
     assert "- src/web/util.ts (imported): Formats dates." in app_prompt
     assert "- src/lib/api.ts (imported): HTTP client for the API." in app_prompt
+
+
+def test_an_import_names_the_nearest_file_its_longest_matching_prefix_ends() -> None:
+    structure = [
+        _directory("/repo/app", 0),
+        _file("/repo/app/main.py", 1, imports=["core.config.settings", "tools"]),
+        _directory("/repo/app/core", 1),
+        _file("/repo/app/core/config.py", 2),
+        _directory("/repo/lib", 0),
+        _directory("/repo/lib/core", 1),
+        _file("/repo/lib/core/config.py", 2),
+        _directory("/repo/tools", 0),
+        _file("/repo/tools/__init__.py", 1),
+    ]
+
+    prompt = _build_user_prompt(structure, structure[1], "")
+
+    assert "- app/core/config.py (imported)" in prompt
+    assert "lib/core/config.py" not in prompt
+    assert "- tools/__init__.py (imported)" in prompt
+
+
+NOTES_FOR_HOSTILE_IMPORTS = """
+from repo_map.llm_service import _build_user_prompt
+files = [
+    {"type": "file", "path": f"/r/d{n}/a.js", "name": "a.js", "level": 1}
+    for n in range(5_000)
+]
+target = {
+    **files[0],
+    "path": "/r/d0/main.js",
+    "imports": ["b/" * 64_000, *(f"b/{n}" for n in range(4_000)), *(f"a/{n}" for n in range(4_000))],
+}
+print(_build_user_prompt([*files, target], target, "").count("(imported)"))
+"""
+
+
+def test_hostile_imports_cannot_stall_the_analysis_pass() -> None:
+    """The child process is what bounds a regression, which would run for minutes."""
+    result = subprocess.run(
+        [sys.executable, "-c", NOTES_FOR_HOSTILE_IMPORTS],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "1\n"
 
 
 def test_target_description_is_not_offered_as_a_note() -> None:
@@ -694,7 +763,7 @@ def test_every_reply_the_schema_admits_passes_validation() -> None:
 
 
 ENDPOINTS_URL = (
-    "https://openrouter.ai/api/v1/models/anthropic/claude-sonnet-5.5/endpoints"
+    "https://openrouter.ai/api/v1/models/anthropic/claude-sonnet-5.6/endpoints"
 )
 
 
@@ -702,7 +771,7 @@ def _endpoints(*parameter_lists: list[str]) -> dict:
     """A model-endpoints body with one endpoint per supported-parameter list."""
     return {
         "data": {
-            "id": "anthropic/claude-sonnet-5.5",
+            "id": "anthropic/claude-sonnet-5.6",
             "endpoints": [
                 {"provider_name": f"Provider {index}", "supported_parameters": params}
                 for index, params in enumerate(parameter_lists)
@@ -711,7 +780,7 @@ def _endpoints(*parameter_lists: list[str]) -> dict:
     }
 
 
-def _resolve(model: str = "anthropic/claude-sonnet-5.5") -> dict:
+def _resolve(model: str = "anthropic/claude-sonnet-5.6") -> dict:
     return asyncio.run(llm_module.resolve_response_format(model))
 
 
@@ -756,8 +825,8 @@ def test_the_lookup_is_keyless_and_bounded_by_a_timeout(monkeypatch) -> None:
     ("model", "path"),
     [
         pytest.param(
-            "anthropic/claude-sonnet-5.5:nitro",
-            "anthropic/claude-sonnet-5.5%3Anitro",
+            "anthropic/claude-sonnet-5.6:nitro",
+            "anthropic/claude-sonnet-5.6%3Anitro",
             id="variant",
         ),
         pytest.param(
@@ -826,7 +895,7 @@ def test_a_failed_lookup_falls_back_to_json_object_with_one_warning(
     assert len(server.fetched) == 1
     warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
     assert len(warnings) == 1
-    assert "anthropic/claude-sonnet-5.5" in warnings[0].getMessage()
+    assert "anthropic/claude-sonnet-5.6" in warnings[0].getMessage()
 
 
 def test_cancelling_the_lookup_propagates(monkeypatch) -> None:
@@ -835,7 +904,7 @@ def test_cancelling_the_lookup_propagates(monkeypatch) -> None:
 
     asyncio.run(
         _cancel_once_started(
-            llm_module.resolve_response_format("anthropic/claude-sonnet-5.5"),
+            llm_module.resolve_response_format("anthropic/claude-sonnet-5.6"),
             hang.entered,
         )
     )
