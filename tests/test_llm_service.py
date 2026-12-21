@@ -7,6 +7,7 @@ import logging
 import re
 import subprocess
 import sys
+import tracemalloc
 
 import pytest
 from aiohttp import RequestInfo
@@ -546,7 +547,7 @@ files = [
 target = {
     **files[0],
     "path": "/r/d0/main.js",
-    "imports": ["b/" * 64_000, *(f"b/{n}" for n in range(4_000)), *(f"a/{n}" for n in range(4_000))],
+    "imports": [*(f"b/{n}" for n in range(4_000)), *(f"a/{n}" for n in range(4_000))],
 }
 print(_build_user_prompt([*files, target], target, "").count("(imported)"))
 """
@@ -563,6 +564,24 @@ def test_hostile_imports_cannot_stall_the_analysis_pass() -> None:
 
     assert result.returncode == 0, result.stderr
     assert result.stdout == "1\n"
+
+
+def test_an_import_deeper_than_any_path_is_cut_to_fit() -> None:
+    """Every prefix of this import, spelled out, would take 64 MB."""
+    structure = [
+        _file("/repo/main.js", 0, imports=["b/" * 8_000]),
+        _file("/repo/b.js", 0),
+    ]
+
+    tracemalloc.start()
+    try:
+        prompt = _build_user_prompt(structure, structure[0], "")
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert "- b.js (imported)" in prompt
+    assert peak_bytes < 4_000_000
 
 
 def test_target_description_is_not_offered_as_a_note() -> None:
