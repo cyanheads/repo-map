@@ -1,12 +1,13 @@
 """Tests for language-specific structural extraction."""
 
-from pathlib import Path
+import json
+import logging
+import subprocess
+import sys
 
-from repo_map.code_parser import (
-    get_imports,
-    get_module_docstring,
-    get_structure,
-)
+import pytest
+
+from repo_map.code_parser import outline_source
 
 JAVA_MAIN_SOURCE = """import java.util.List;
 import static java.util.Arrays.asList;
@@ -20,17 +21,24 @@ public class Main {
 """
 
 
-def _write(tmp_path: Path, name: str, source: str) -> str:
-    """Write a fixture file and return its path as a string."""
-    path = tmp_path / name
-    path.write_text(source, encoding="utf-8")
-    return str(path)
+def get_structure(
+    source: str, language: str
+) -> tuple[dict[str, list[str]], list[str], list[str]]:
+    """The classes, functions, and constants of ``source``'s outline."""
+    outline = outline_source(source, language, "sample")
+    return outline.classes, outline.functions, outline.constants
 
 
-def test_python_extraction_reports_top_level_structure(tmp_path) -> None:
-    source = tmp_path / "sample.py"
-    source.write_text(
-        '''"""Module summary."""
+def get_imports(source: str, language: str) -> list[str]:
+    return outline_source(source, language, "sample").imports
+
+
+def get_module_docstring(source: str, language: str) -> str:
+    return outline_source(source, language, "sample").docstring
+
+
+def test_python_extraction_reports_top_level_structure() -> None:
+    source = '''"""Module summary."""
 
 import os
 from pathlib import Path
@@ -43,46 +51,36 @@ class Runner:
 
 def main():
     return Runner().run()
-''',
-        encoding="utf-8",
-    )
+'''
 
-    classes, functions, constants = get_structure(str(source), "Python")
+    classes, functions, constants = get_structure(source, "Python")
 
     assert classes == {"Runner": ["run"]}
     assert functions == ["main"]
     assert constants == ["LIMIT"]
-    assert get_imports(str(source), "Python") == ["os", "pathlib.Path"]
-    assert get_module_docstring(str(source), "Python") == "Module summary."
+    assert get_imports(source, "Python") == ["os", "pathlib.Path"]
+    assert get_module_docstring(source, "Python") == "Module summary."
 
 
-def test_javascript_extraction_reports_simple_class_and_function(tmp_path) -> None:
-    source = tmp_path / "sample.js"
-    source.write_text(
-        "class Runner {\n  run() {}\n}\nconst LIMIT = 3;\n",
-        encoding="utf-8",
-    )
+def test_javascript_extraction_reports_simple_class_and_function() -> None:
+    source = "class Runner {\n  run() {}\n}\nconst LIMIT = 3;\n"
 
-    classes, functions, constants = get_structure(str(source), "JavaScript")
+    classes, functions, constants = get_structure(source, "JavaScript")
 
     assert classes == {"Runner": ["run"]}
     assert functions == []
     assert constants == ["LIMIT"]
 
 
-def test_java_extraction_reports_class_method_and_constant(tmp_path) -> None:
-    source = _write(
-        tmp_path,
-        "Counter.java",
-        """import java.util.List;
+def test_java_extraction_reports_class_method_and_constant() -> None:
+    source = """import java.util.List;
 
 public class Counter {
     public static final int LIMIT = 3;
 
     private int count(int x) { return x; }
 }
-""",
-    )
+"""
 
     classes, functions, constants = get_structure(source, "Java")
 
@@ -92,11 +90,8 @@ public class Counter {
     assert get_imports(source, "Java") == ["java.util.List"]
 
 
-def test_csharp_extraction_reports_class_method_and_constant(tmp_path) -> None:
-    source = _write(
-        tmp_path,
-        "Counter.cs",
-        """using System.Text;
+def test_csharp_extraction_reports_class_method_and_constant() -> None:
+    source = """using System.Text;
 
 public class Counter
 {
@@ -104,8 +99,7 @@ public class Counter
 
     private int Count(int x) { return x; }
 }
-""",
-    )
+"""
 
     classes, functions, constants = get_structure(source, "C#")
 
@@ -115,19 +109,15 @@ public class Counter
     assert get_imports(source, "C#") == ["System.Text"]
 
 
-def test_typescript_extraction_reports_class_and_relative_import(tmp_path) -> None:
-    source = _write(
-        tmp_path,
-        "service.ts",
-        """import { Local } from "./local";
+def test_typescript_extraction_reports_class_and_relative_import() -> None:
+    source = """import { Local } from "./local";
 
 export class Service {
   fetch() {}
 }
 
 const LIMIT = 3;
-""",
-    )
+"""
 
     classes, functions, constants = get_structure(source, "TypeScript")
 
@@ -137,18 +127,14 @@ const LIMIT = 3;
     assert get_imports(source, "TypeScript") == ["./local"]
 
 
-def test_ruby_module_docstring_is_empty(tmp_path) -> None:
-    source = _write(
-        tmp_path,
-        "runner.rb",
-        "# Runner for the batch job.\nclass Runner\nend\n",
-    )
+def test_ruby_module_docstring_is_empty() -> None:
+    source = "# Runner for the batch job.\nclass Runner\nend\n"
 
     assert get_module_docstring(source, "Ruby") == ""
 
 
-def test_python_extraction_reports_module_level_async_function(tmp_path) -> None:
-    source = _write(tmp_path, "sample.py", "async def run():\n    pass\n")
+def test_python_extraction_reports_module_level_async_function() -> None:
+    source = "async def run():\n    pass\n"
 
     classes, functions, constants = get_structure(source, "Python")
 
@@ -157,24 +143,16 @@ def test_python_extraction_reports_module_level_async_function(tmp_path) -> None
     assert constants == []
 
 
-def test_python_extraction_reports_async_method_in_class(tmp_path) -> None:
-    source = _write(
-        tmp_path,
-        "sample3.py",
-        "class Runner:\n    async def run(self):\n        pass\n",
-    )
+def test_python_extraction_reports_async_method_in_class() -> None:
+    source = "class Runner:\n    async def run(self):\n        pass\n"
 
     classes, _, _ = get_structure(source, "Python")
 
     assert classes == {"Runner": ["run"]}
 
 
-def test_javascript_class_scope_closes_at_end_of_class_body(tmp_path) -> None:
-    source = _write(
-        tmp_path,
-        "sample.js",
-        "class A {\n  method() {}\n}\nfunction outside() {}\n",
-    )
+def test_javascript_class_scope_closes_at_end_of_class_body() -> None:
+    source = "class A {\n  method() {}\n}\nfunction outside() {}\n"
 
     classes, functions, _ = get_structure(source, "JavaScript")
 
@@ -182,12 +160,8 @@ def test_javascript_class_scope_closes_at_end_of_class_body(tmp_path) -> None:
     assert functions == ["outside"]
 
 
-def test_javascript_call_expression_is_not_reported_as_method(tmp_path) -> None:
-    source = _write(
-        tmp_path,
-        "sample2.js",
-        "class B {\n  init() {\n    helper();\n  }\n}\n",
-    )
+def test_javascript_call_expression_is_not_reported_as_method() -> None:
+    source = "class B {\n  init() {\n    helper();\n  }\n}\n"
 
     classes, functions, _ = get_structure(source, "JavaScript")
 
@@ -195,11 +169,8 @@ def test_javascript_call_expression_is_not_reported_as_method(tmp_path) -> None:
     assert functions == []
 
 
-def test_javascript_control_flow_is_not_reported_as_method(tmp_path) -> None:
-    source = _write(
-        tmp_path,
-        "flow.js",
-        """class C {
+def test_javascript_control_flow_is_not_reported_as_method() -> None:
+    source = """class C {
   run(items) {
     for (const item of items) {
       if (item) {
@@ -208,8 +179,7 @@ def test_javascript_control_flow_is_not_reported_as_method(tmp_path) -> None:
     }
   }
 }
-""",
-    )
+"""
 
     classes, functions, _ = get_structure(source, "JavaScript")
 
@@ -217,11 +187,8 @@ def test_javascript_control_flow_is_not_reported_as_method(tmp_path) -> None:
     assert functions == []
 
 
-def test_typescript_annotated_methods_are_reported(tmp_path) -> None:
-    source = _write(
-        tmp_path,
-        "Queue.ts",
-        """export class Queue {
+def test_typescript_annotated_methods_are_reported() -> None:
+    source = """export class Queue {
   private readonly items: string[] = [];
 
   constructor(private ttl: number) {}
@@ -238,8 +205,7 @@ def test_typescript_annotated_methods_are_reported(tmp_path) -> None:
     return this.items.map(fn);
   }
 }
-""",
-    )
+"""
 
     classes, functions, _ = get_structure(source, "TypeScript")
 
@@ -247,11 +213,8 @@ def test_typescript_annotated_methods_are_reported(tmp_path) -> None:
     assert functions == []
 
 
-def test_typescript_module_docstring_returns_only_jsdoc_header(tmp_path) -> None:
-    source = _write(
-        tmp_path,
-        "Service.ts",
-        """/**
+def test_typescript_module_docstring_returns_only_jsdoc_header() -> None:
+    source = """/**
  * Service for fetching users.
  */
 import { Local } from "./local";
@@ -259,47 +222,36 @@ import { Local } from "./local";
 // helper for retries
 export const retry = () => 1;
 // another note
-""",
-    )
+"""
 
     assert get_module_docstring(source, "TypeScript") == "Service for fetching users."
 
 
-def test_typescript_module_docstring_returns_leading_line_comment_run(
-    tmp_path,
-) -> None:
-    source = _write(
-        tmp_path,
-        "Utils.ts",
-        """
+def test_typescript_module_docstring_returns_leading_line_comment_run() -> None:
+    source = """
 // Utility helpers.
 // Shared across services.
 import { Local } from "./local";
 // unrelated trailing note
-""",
-    )
+"""
 
     docstring = get_module_docstring(source, "TypeScript")
 
     assert docstring == "Utility helpers. Shared across services."
 
 
-def test_typescript_module_docstring_excludes_comments_after_header(tmp_path) -> None:
-    source = _write(
-        tmp_path,
-        "Late.ts",
-        """import { Local } from "./local";
+def test_typescript_module_docstring_excludes_comments_after_header() -> None:
+    source = """import { Local } from "./local";
 
 // helper for retries
 export const retry = () => 1;
-""",
-    )
+"""
 
     assert get_module_docstring(source, "TypeScript") == ""
 
 
-def test_java_imports_include_static_targets(tmp_path) -> None:
-    source = _write(tmp_path, "Main.java", JAVA_MAIN_SOURCE)
+def test_java_imports_include_static_targets() -> None:
+    source = JAVA_MAIN_SOURCE
 
     assert get_imports(source, "Java") == [
         "java.util.List",
@@ -307,16 +259,14 @@ def test_java_imports_include_static_targets(tmp_path) -> None:
     ]
 
 
-def test_java_imports_keep_wildcard_specifier_intact(tmp_path) -> None:
-    source = _write(tmp_path, "Wild.java", "import java.util.*;\n")
+def test_java_imports_keep_wildcard_specifier_intact() -> None:
+    source = "import java.util.*;\n"
 
     assert get_imports(source, "Java") == ["java.util.*"]
 
 
-def test_java_structure_reports_static_generic_and_constructor_methods(
-    tmp_path,
-) -> None:
-    source = _write(tmp_path, "Main.java", JAVA_MAIN_SOURCE)
+def test_java_structure_reports_static_generic_and_constructor_methods() -> None:
+    source = JAVA_MAIN_SOURCE
 
     assert get_structure(source, "Java") == (
         {"Main": ["main", "getNames", "Main", "count"]},
@@ -325,19 +275,15 @@ def test_java_structure_reports_static_generic_and_constructor_methods(
     )
 
 
-def test_java_structure_ignores_field_initializers_and_calls(tmp_path) -> None:
-    source = _write(
-        tmp_path,
-        "Widget.java",
-        """public class Widget {
+def test_java_structure_ignores_field_initializers_and_calls() -> None:
+    source = """public class Widget {
     public static final int LIMIT = compute(3);
 
     private void render() {
         helper();
     }
 }
-""",
-    )
+"""
 
     classes, functions, constants = get_structure(source, "Java")
 
@@ -346,13 +292,8 @@ def test_java_structure_ignores_field_initializers_and_calls(tmp_path) -> None:
     assert constants == ["LIMIT"]
 
 
-def test_csharp_structure_reports_static_generic_and_constructor_methods(
-    tmp_path,
-) -> None:
-    source = _write(
-        tmp_path,
-        "Main.cs",
-        """using System.Collections.Generic;
+def test_csharp_structure_reports_static_generic_and_constructor_methods() -> None:
+    source = """using System.Collections.Generic;
 
 public class Main
 {
@@ -361,8 +302,7 @@ public class Main
     public Main() {}
     private int Count(int x) { return x; }
 }
-""",
-    )
+"""
 
     assert get_structure(source, "C#") == (
         {"Main": ["Run", "GetNames", "Main", "Count"]},
@@ -371,15 +311,11 @@ public class Main
     )
 
 
-def test_typescript_imports_accept_scoped_and_hyphenated_specifiers(tmp_path) -> None:
-    source = _write(
-        tmp_path,
-        "Service.ts",
-        """import { useQuery } from "@tanstack/react-query";
+def test_typescript_imports_accept_scoped_and_hyphenated_specifiers() -> None:
+    source = """import { useQuery } from "@tanstack/react-query";
 import { format } from "date-fns";
 import { Local } from "./local";
-""",
-    )
+"""
 
     assert get_imports(source, "TypeScript") == [
         "@tanstack/react-query",
@@ -388,15 +324,11 @@ import { Local } from "./local";
     ]
 
 
-def test_typescript_imports_accept_side_effect_and_reexport_forms(tmp_path) -> None:
-    source = _write(
-        tmp_path,
-        "Extra.ts",
-        """import "./polyfills";
+def test_typescript_imports_accept_side_effect_and_reexport_forms() -> None:
+    source = """import "./polyfills";
 export { format } from "date-fns";
 import Default from "lodash";
-""",
-    )
+"""
 
     assert get_imports(source, "TypeScript") == [
         "./polyfills",
@@ -405,71 +337,51 @@ import Default from "lodash";
     ]
 
 
-def test_javascript_imports_accept_omitted_semicolons(tmp_path) -> None:
-    source = _write(
-        tmp_path,
-        "loose.js",
-        """import { format } from 'date-fns'
+def test_javascript_imports_accept_omitted_semicolons() -> None:
+    source = """import { format } from 'date-fns'
 import Default from "lodash"
 export * from "./local"
-""",
-    )
+"""
 
     assert get_imports(source, "JavaScript") == ["date-fns", "lodash", "./local"]
 
 
-def test_typescript_imports_accept_type_only_imports_from_es_modules(tmp_path) -> None:
-    source = _write(
-        tmp_path,
-        "mod.mts",
-        """import type { T } from './t.mjs'
+def test_typescript_imports_accept_type_only_imports_from_es_modules() -> None:
+    source = """import type { T } from './t.mjs'
 export type { U } from "./u.mts";
-""",
-    )
+"""
 
     assert get_imports(source, "TypeScript") == ["./t.mjs", "./u.mts"]
 
 
-def test_javascript_imports_skip_commonjs_require_calls(tmp_path) -> None:
+def test_javascript_imports_skip_commonjs_require_calls() -> None:
     """A `.cjs` file contributes only its ES module syntax lines."""
-    source = _write(
-        tmp_path,
-        "server.cjs",
-        """const local = require('./local.cjs')
+    source = """const local = require('./local.cjs')
 const { format } = require("date-fns");
 import Default from './default.mjs'
-""",
-    )
+"""
 
     assert get_imports(source, "JavaScript") == ["./default.mjs"]
 
 
-def test_typescript_imports_ignore_non_import_statements(tmp_path) -> None:
-    source = _write(
-        tmp_path,
-        "Noise.ts",
-        """const label = "import { a } from 'b';";
+def test_typescript_imports_ignore_non_import_statements() -> None:
+    source = """const label = "import { a } from 'b';";
 export const NAME = "date-fns";
 export default class Service {}
-""",
-    )
+"""
 
     assert get_imports(source, "TypeScript") == []
 
 
-def test_java_structure_reports_sequential_classes_separately(tmp_path) -> None:
-    source = _write(
-        tmp_path,
-        "Pair.java",
-        """public class First {
+def test_java_structure_reports_sequential_classes_separately() -> None:
+    source = """public class First {
     public void alpha() {}
 }
 
 public class Second {
     public void beta() {}
 }
-""",
-    )
+"""
 
     classes, functions, _ = get_structure(source, "Java")
 
@@ -477,11 +389,8 @@ public class Second {
     assert functions == []
 
 
-def test_csharp_structure_reports_sequential_classes_separately(tmp_path) -> None:
-    source = _write(
-        tmp_path,
-        "Pair.cs",
-        """public class First
+def test_csharp_structure_reports_sequential_classes_separately() -> None:
+    source = """public class First
 {
     public void Alpha() {}
 }
@@ -490,8 +399,7 @@ public class Second
 {
     public void Beta() {}
 }
-""",
-    )
+"""
 
     classes, functions, _ = get_structure(source, "C#")
 
@@ -499,26 +407,14 @@ public class Second
     assert functions == []
 
 
-def test_structure_of_unreadable_file_is_empty(tmp_path) -> None:
-    missing = str(tmp_path / "absent.java")
-
-    assert get_structure(missing, "Java") == ({}, [], [])
-    assert get_structure(str(tmp_path / "absent.cs"), "C#") == ({}, [], [])
-    assert get_structure(str(tmp_path / "absent.js"), "JavaScript") == ({}, [], [])
+def test_structure_of_empty_file_is_empty() -> None:
+    assert get_structure((""), "Java") == ({}, [], [])
+    assert get_structure((""), "C#") == ({}, [], [])
+    assert get_structure((""), "JavaScript") == ({}, [], [])
 
 
-def test_structure_of_empty_file_is_empty(tmp_path) -> None:
-    assert get_structure(_write(tmp_path, "Empty.java", ""), "Java") == ({}, [], [])
-    assert get_structure(_write(tmp_path, "Empty.cs", ""), "C#") == ({}, [], [])
-    assert get_structure(_write(tmp_path, "empty.js", ""), "JavaScript") == ({}, [], [])
-
-
-def test_javascript_prose_in_line_comment_is_not_reported_as_class(tmp_path) -> None:
-    source = _write(
-        tmp_path,
-        "prose.js",
-        "// This helper is the class of thing we need.\nconst x = 1;\n",
-    )
+def test_javascript_prose_in_line_comment_is_not_reported_as_class() -> None:
+    source = "// This helper is the class of thing we need.\nconst x = 1;\n"
 
     classes, functions, constants = get_structure(source, "JavaScript")
 
@@ -527,18 +423,14 @@ def test_javascript_prose_in_line_comment_is_not_reported_as_class(tmp_path) -> 
     assert constants == ["x"]
 
 
-def test_javascript_commented_out_class_is_not_reported(tmp_path) -> None:
-    source = _write(
-        tmp_path,
-        "legacy.js",
-        """/*
+def test_javascript_commented_out_class_is_not_reported() -> None:
+    source = """/*
 class Legacy {
   gone() {}
 }
 */
 function live() {}
-""",
-    )
+"""
 
     classes, functions, _ = get_structure(source, "JavaScript")
 
@@ -546,12 +438,8 @@ function live() {}
     assert functions == ["live"]
 
 
-def test_javascript_class_in_string_literal_is_not_reported(tmp_path) -> None:
-    source = _write(
-        tmp_path,
-        "literal.js",
-        'const label = "class Ghost {";\nfunction live() {}\n',
-    )
+def test_javascript_class_in_string_literal_is_not_reported() -> None:
+    source = 'const label = "class Ghost {";\nfunction live() {}\n'
 
     classes, functions, constants = get_structure(source, "JavaScript")
 
@@ -560,11 +448,8 @@ def test_javascript_class_in_string_literal_is_not_reported(tmp_path) -> None:
     assert constants == ["label"]
 
 
-def test_java_prose_in_comments_is_not_reported_as_class(tmp_path) -> None:
-    source = _write(
-        tmp_path,
-        "Prose.java",
-        """// This helper is the class of thing we need.
+def test_java_prose_in_comments_is_not_reported_as_class() -> None:
+    source = """// This helper is the class of thing we need.
 /*
 public class Legacy {
     public void gone() {}
@@ -573,8 +458,7 @@ public class Legacy {
 public class Real {
     public void alpha() {}
 }
-""",
-    )
+"""
 
     classes, functions, _ = get_structure(source, "Java")
 
@@ -582,17 +466,13 @@ public class Real {
     assert functions == []
 
 
-def test_java_class_in_string_literal_is_not_reported(tmp_path) -> None:
-    source = _write(
-        tmp_path,
-        "Literal.java",
-        """public class Holder {
+def test_java_class_in_string_literal_is_not_reported() -> None:
+    source = """public class Holder {
     public static final String LABEL = "class Ghost";
 
     public void alpha() {}
 }
-""",
-    )
+"""
 
     classes, functions, constants = get_structure(source, "Java")
 
@@ -601,11 +481,8 @@ def test_java_class_in_string_literal_is_not_reported(tmp_path) -> None:
     assert constants == ["LABEL"]
 
 
-def test_csharp_prose_in_comments_is_not_reported_as_class(tmp_path) -> None:
-    source = _write(
-        tmp_path,
-        "Prose.cs",
-        """// This helper is the class of thing we need.
+def test_csharp_prose_in_comments_is_not_reported_as_class() -> None:
+    source = """// This helper is the class of thing we need.
 /*
 public class Legacy
 {
@@ -616,8 +493,7 @@ public class Real
 {
     public void Alpha() {}
 }
-""",
-    )
+"""
 
     classes, functions, _ = get_structure(source, "C#")
 
@@ -625,18 +501,14 @@ public class Real
     assert functions == []
 
 
-def test_csharp_class_in_string_literal_is_not_reported(tmp_path) -> None:
-    source = _write(
-        tmp_path,
-        "Literal.cs",
-        """public class Holder
+def test_csharp_class_in_string_literal_is_not_reported() -> None:
+    source = """public class Holder
 {
     public const string LABEL = "class Ghost";
 
     public void Alpha() {}
 }
-""",
-    )
+"""
 
     classes, functions, constants = get_structure(source, "C#")
 
@@ -645,21 +517,15 @@ def test_csharp_class_in_string_literal_is_not_reported(tmp_path) -> None:
     assert constants == ["LABEL"]
 
 
-def test_java_class_declaration_modifiers_and_generics_are_recognized(
-    tmp_path,
-) -> None:
-    source = _write(
-        tmp_path,
-        "Shape.java",
-        """public abstract class Shape<T extends Number> {
+def test_java_class_declaration_modifiers_and_generics_are_recognized() -> None:
+    source = """public abstract class Shape<T extends Number> {
     public abstract double area();
 }
 
 final class Circle extends Shape<Double> {
     public double area() { return 0; }
 }
-""",
-    )
+"""
 
     classes, functions, _ = get_structure(source, "Java")
 
@@ -667,13 +533,8 @@ final class Circle extends Shape<Double> {
     assert functions == []
 
 
-def test_csharp_class_declaration_modifiers_and_generics_are_recognized(
-    tmp_path,
-) -> None:
-    source = _write(
-        tmp_path,
-        "Box.cs",
-        """namespace N
+def test_csharp_class_declaration_modifiers_and_generics_are_recognized() -> None:
+    source = """namespace N
 {
     internal sealed partial class Box<T>
     {
@@ -685,8 +546,7 @@ def test_csharp_class_declaration_modifiers_and_generics_are_recognized(
         public static int Count() { return 0; }
     }
 }
-""",
-    )
+"""
 
     classes, functions, _ = get_structure(source, "C#")
 
@@ -694,15 +554,11 @@ def test_csharp_class_declaration_modifiers_and_generics_are_recognized(
     assert functions == []
 
 
-def test_java_annotated_class_declaration_is_recognized(tmp_path) -> None:
-    source = _write(
-        tmp_path,
-        "Old.java",
-        """@Deprecated public class Old {
+def test_java_annotated_class_declaration_is_recognized() -> None:
+    source = """@Deprecated public class Old {
     public void gone() {}
 }
-""",
-    )
+"""
 
     classes, functions, _ = get_structure(source, "Java")
 
@@ -710,16 +566,12 @@ def test_java_annotated_class_declaration_is_recognized(tmp_path) -> None:
     assert functions == []
 
 
-def test_csharp_attributed_class_declaration_is_recognized(tmp_path) -> None:
-    source = _write(
-        tmp_path,
-        "Old.cs",
-        """[Obsolete("retired")] public class Old
+def test_csharp_attributed_class_declaration_is_recognized() -> None:
+    source = """[Obsolete("retired")] public class Old
 {
     public void Gone() {}
 }
-""",
-    )
+"""
 
     classes, functions, _ = get_structure(source, "C#")
 
@@ -727,12 +579,8 @@ def test_csharp_attributed_class_declaration_is_recognized(tmp_path) -> None:
     assert functions == []
 
 
-def test_javascript_anonymous_class_is_not_named_after_its_clause(tmp_path) -> None:
-    source = _write(
-        tmp_path,
-        "anon.js",
-        "export default class extends Base {\n  method() {}\n}\n",
-    )
+def test_javascript_anonymous_class_is_not_named_after_its_clause() -> None:
+    source = "export default class extends Base {\n  method() {}\n}\n"
 
     classes, functions, _ = get_structure(source, "JavaScript")
 
@@ -740,17 +588,13 @@ def test_javascript_anonymous_class_is_not_named_after_its_clause(tmp_path) -> N
     assert functions == []
 
 
-def test_typescript_exported_default_class_is_recognized(tmp_path) -> None:
-    source = _write(
-        tmp_path,
-        "Widget.ts",
-        """export default abstract class Widget<T> {
+def test_typescript_exported_default_class_is_recognized() -> None:
+    source = """export default abstract class Widget<T> {
   render(value: T): void {}
 }
 
 function helper() {}
-""",
-    )
+"""
 
     classes, functions, _ = get_structure(source, "TypeScript")
 
@@ -758,17 +602,13 @@ function helper() {}
     assert functions == ["helper"]
 
 
-def test_java_member_after_class_body_is_a_top_level_function(tmp_path) -> None:
-    source = _write(
-        tmp_path,
-        "Orphan.java",
-        """public class First {
+def test_java_member_after_class_body_is_a_top_level_function() -> None:
+    source = """public class First {
   public void alpha() {}
 }
 
 public void orphan() {}
-""",
-    )
+"""
 
     classes, functions, _ = get_structure(source, "Java")
 
@@ -776,18 +616,14 @@ public void orphan() {}
     assert functions == ["orphan"]
 
 
-def test_csharp_member_after_class_body_is_a_top_level_function(tmp_path) -> None:
-    source = _write(
-        tmp_path,
-        "Orphan.cs",
-        """namespace N {
+def test_csharp_member_after_class_body_is_a_top_level_function() -> None:
+    source = """namespace N {
   public class C {
     public void alpha() {}
   }
 }
 public static void Helper() {}
-""",
-    )
+"""
 
     classes, functions, _ = get_structure(source, "C#")
 
@@ -795,11 +631,8 @@ public static void Helper() {}
     assert functions == ["Helper"]
 
 
-def test_java_nested_blocks_do_not_close_class_scope_early(tmp_path) -> None:
-    source = _write(
-        tmp_path,
-        "Widget.java",
-        """public class Widget {
+def test_java_nested_blocks_do_not_close_class_scope_early() -> None:
+    source = """public class Widget {
     private void render(boolean ready) {
         if (ready) {
             draw();
@@ -810,8 +643,7 @@ def test_java_nested_blocks_do_not_close_class_scope_early(tmp_path) -> None:
 }
 
 public static void main(String[] args) {}
-""",
-    )
+"""
 
     classes, functions, _ = get_structure(source, "Java")
 
@@ -819,11 +651,8 @@ public static void main(String[] args) {}
     assert functions == ["main"]
 
 
-def test_csharp_nested_blocks_do_not_close_class_scope_early(tmp_path) -> None:
-    source = _write(
-        tmp_path,
-        "Widget.cs",
-        """public class Widget
+def test_csharp_nested_blocks_do_not_close_class_scope_early() -> None:
+    source = """public class Widget
 {
     private void Render(bool ready)
     {
@@ -837,8 +666,7 @@ def test_csharp_nested_blocks_do_not_close_class_scope_early(tmp_path) -> None:
 }
 
 public static void Main() {}
-""",
-    )
+"""
 
     classes, functions, _ = get_structure(source, "C#")
 
@@ -846,21 +674,15 @@ public static void Main() {}
     assert functions == ["Main"]
 
 
-def test_java_braces_in_strings_and_comments_do_not_shift_class_scope(
-    tmp_path,
-) -> None:
-    source = _write(
-        tmp_path,
-        "Braces.java",
-        """public class Braces {
+def test_java_braces_in_strings_and_comments_do_not_shift_class_scope() -> None:
+    source = """public class Braces {
     public String template() {
         return "{ not a block";  // a trailing } in a comment
     }
 }
 
 public void orphan() {}
-""",
-    )
+"""
 
     classes, functions, _ = get_structure(source, "Java")
 
@@ -868,20 +690,123 @@ public void orphan() {}
     assert functions == ["orphan"]
 
 
-def test_javascript_braces_in_block_comment_do_not_close_class_scope(tmp_path) -> None:
-    source = _write(
-        tmp_path,
-        "commented.js",
-        """class A {
+def test_javascript_braces_in_block_comment_do_not_close_class_scope() -> None:
+    source = """class A {
   /* closes with } here
      and opens with { there */
   method() {}
 }
 function outside() {}
-""",
-    )
+"""
 
     classes, functions, _ = get_structure(source, "JavaScript")
 
     assert classes == {"A": ["method"]}
     assert functions == ["outside"]
+
+
+#: Long enough that a pattern which backtracks needs minutes for one line, while
+#: a linear one takes about a second.
+LONG = 1_000_000
+
+OUTLINE_STDIN = """
+import json, sys
+from repo_map.code_parser import outline_source
+outline = outline_source(sys.stdin.read(), sys.argv[1], "sample")
+print(json.dumps([outline.classes, outline.functions, outline.imports]))
+"""
+
+
+@pytest.mark.parametrize(
+    ("language", "line"),
+    [
+        ("Java", "public" + " " * LONG),
+        ("Java", "public " + "a " * (LONG // 2)),
+        ("C#", "public " * (LONG // 7) + "!"),
+        ("JavaScript", "class A {\na" + " " * LONG),
+        ("JavaScript", "class A {\nstatic" + " " * LONG),
+        ("JavaScript", "class A {\na(" + "):" * (LONG // 2)),
+        ("JavaScript", "import" + " " * LONG),
+        ("TypeScript", "export " + " from" * (LONG // 5)),
+        ("JavaScript", "'\\" * (LONG // 2)),
+        ("JavaScript", "/*" * (LONG // 2)),
+    ],
+)
+def test_a_hostile_line_cannot_stall_the_parser(language: str, line: str) -> None:
+    """The child process is what bounds a regression, which would never return."""
+    result = subprocess.run(
+        [sys.executable, "-c", OUTLINE_STDIN, language],
+        input=line,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    assert result.returncode == 0, result.stderr
+    classes, functions, imports = json.loads(result.stdout)
+    assert (functions, imports) == ([], [])
+    assert classes in ({}, {"A": []})
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param("x = " + "-" * 60_000 + "1\n", id="parser-stack"),
+        pytest.param("x = a" + ".a" * 30_000 + "\n", id="recursion"),
+        pytest.param('print "python 2"\n', id="syntax-error"),
+    ],
+)
+def test_python_that_cannot_be_parsed_is_one_warning_and_an_empty_outline(
+    caplog, source: str
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="repo_map.code_parser"):
+        outline = outline_source(source, "Python", "src/odd.py")
+
+    assert (outline.classes, outline.functions, outline.constants) == ({}, [], [])
+    assert (outline.imports, outline.docstring) == ([], "")
+    assert [record.levelname for record in caplog.records] == ["WARNING"]
+    assert "src/odd.py" in caplog.text
+
+
+def test_warnings_about_the_analyzed_code_are_not_repeated(recwarn) -> None:
+    """An invalid escape sequence is the analyzed file's business, not the run's."""
+    outline = outline_source('PATTERN = "\\d+"\n', "Python", "sample.py")
+
+    assert outline.constants == ["PATTERN"]
+    assert list(recwarn) == []
+
+
+@pytest.mark.parametrize(
+    ("language", "source", "imports", "docstring"),
+    [
+        ("Python", '"""Doc."""\r\nimport os\r\n', ["os"], "Doc."),
+        ("Java", "import java.util.List;\r\n", ["java.util.List"], ""),
+        ("TypeScript", "// Doc.\r\nimport './a'\r\n", ["./a"], "Doc."),
+    ],
+)
+def test_a_byte_order_mark_and_crlf_line_ends_change_nothing(
+    language: str, source: str, imports: list[str], docstring: str
+) -> None:
+    outline = outline_source(f"\ufeff{source}", language, "sample")
+
+    assert outline.imports == imports
+    assert outline.docstring == docstring
+
+
+def test_a_lone_carriage_return_ends_a_line() -> None:
+    outline = outline_source("import './a'\rimport './b'\r", "JavaScript", "sample")
+
+    assert outline.imports == ["./a", "./b"]
+
+
+def test_a_call_before_a_block_on_one_line_is_not_a_method() -> None:
+    """The brace opens a statement after the semicolon, not the call's body."""
+    source = "class A {\n  run() { }\n  pick(a ? f(b) : c); { }\n}\n"
+
+    assert get_structure(source, "JavaScript")[0] == {"A": ["run"]}
+
+
+def test_a_java_line_whose_last_word_is_not_a_name_declares_no_member() -> None:
+    source = "class A {\n  private Map<K, V> (x);\n  public int size() { }\n}\n"
+
+    assert get_structure(source, "Java")[0] == {"A": ["size"]}

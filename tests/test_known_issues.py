@@ -6,7 +6,7 @@ import repo_map.cli_handler as cli_module
 import repo_map.llm_service as llm_module
 from repo_map.cache_manager import load_cache
 from repo_map.cli_handler import RepoMapApp, plan_upload
-from repo_map.code_parser import get_structure
+from repo_map.code_parser import outline_source
 from repo_map.file_scanner import load_source_snapshot, summarize_repo
 from repo_map.llm_service import AnalysisOutcome
 
@@ -75,20 +75,14 @@ def test_class_only_and_data_files_are_eligible_for_enrichment(tmp_path) -> None
     ]
 
 
-def test_parser_preserves_async_and_javascript_scope(tmp_path) -> None:
-    python_source = tmp_path / "sample.py"
-    python_source.write_text("async def run():\n    pass\n", encoding="utf-8")
-    javascript_source = tmp_path / "sample.js"
-    javascript_source.write_text(
+def test_parser_preserves_async_and_javascript_scope() -> None:
+    python = outline_source("async def run():\n    pass\n", "Python", "sample.py")
+    javascript = outline_source(
         "class A {\n  method() {}\n}\nfunction outside() {}\n",
-        encoding="utf-8",
+        "JavaScript",
+        "sample.js",
     )
 
-    _, python_functions, _ = get_structure(str(python_source), "Python")
-    javascript_classes, javascript_functions, _ = get_structure(
-        str(javascript_source), "JavaScript"
-    )
-
-    assert python_functions == ["run"]
-    assert javascript_classes == {"A": ["method"]}
-    assert javascript_functions == ["outside"]
+    assert python.functions == ["run"]
+    assert javascript.classes == {"A": ["method"]}
+    assert javascript.functions == ["outside"]

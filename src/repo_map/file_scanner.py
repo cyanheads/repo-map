@@ -1,21 +1,23 @@
 """Scans the repository to identify and summarize files."""
 
+import base64
 import codecs
 import hashlib
-import json
 import logging
 import os
 import re
 import sqlite3
 import stat
+from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from typing import Any, Self
 
 import pathspec
 from pathspec.patterns.gitignore.spec import GitIgnoreSpecPattern
+from pydantic import TypeAdapter, ValidationError
 
 from repo_map.cache_manager import relative_cache_key
-from repo_map.code_parser import get_imports, get_module_docstring, get_structure
+from repo_map.code_parser import outline_source
 from repo_map.models import (
     MAX_SOURCE_BYTES,
     SUPPORTED_LANGUAGES,
@@ -35,6 +37,36 @@ _LANGUAGE_SUFFIXES = tuple(
 # lookahead, so each label is read once and those dashes can open the next line.
 _PEM_BEGIN_LABEL = re.compile(r"-----BEGIN ([A-Z0-9 ]*+)(?=-----)")
 _KEY_LABEL_SUFFIX = re.compile(r"[A-Z ]*")
+
+
+def _base64_spellings(text: bytes) -> Iterator[str]:
+    """The characters base64 always writes for ``text``, for each way it can align.
+
+    Three bytes become four characters, so ``text`` has three spellings,
+    depending on how many bytes come before it. The characters at either end
+    that also carry a neighbor's bits are left out.
+    """
+    for lead in range(3):
+        encoded = base64.b64encode(bytes(lead) + text).decode("ascii")
+        yield encoded[(lead * 8 + 5) // 6 : (lead + len(text)) * 8 // 6]
+
+
+# The end of a private key's PEM header or footer, in base64. The second label
+# is PGP's.
+_BASE64_KEY_LABEL = re.compile(
+    "|".join(
+        re.escape(spelling)
+        for label in (b"PRIVATE KEY-----", b"PRIVATE KEY BLOCK-----")
+        for spelling in _base64_spellings(label)
+    )
+)
+# What can interrupt a base64 run that is wrapped: white space, escaped line
+# breaks, and the quotes, plus signs, and comment markers of a literal split
+# over several source lines.
+_BASE64_GAP = re.compile(
+    r"(?:\\[nrt]|[^A-Za-z0-9+/])"
+    r"(?:\\[nrt]|[^A-Za-z0-9+/]|[+/]++(?![A-Za-z0-9]))*+"
+)
 
 DEFAULT_IGNORE_PATTERNS = [
     ".git/",
@@ -164,6 +196,17 @@ def _level(base: str, rules: list[GitIgnoreSpecPattern]) -> tuple[_IgnoreLevel, 
     return (_IgnoreLevel(base, pathspec.GitIgnoreSpec(rules)),) if rules else ()
 
 
+def _pattern_path(path: str) -> str:
+    """``path`` as the compiled patterns can match it, at the same length.
+
+    pathspec writes ``*`` across directories as ``.``, which stops at a line
+    break, so one in a directory's name would hide everything below it from
+    the rules. No pattern can name a line break, so any other character that
+    only wildcards match stands in for it.
+    """
+    return path.replace("\n", "\x01")
+
+
 def _levels_exclude(levels: tuple[_IgnoreLevel, ...], path: str) -> bool:
     """Whether the deepest level with a pattern matching ``path`` excludes it.
 
@@ -214,7 +257,7 @@ class _IgnoreRules:
         for depth in range(len(names)):
             base = "".join(f"{name}/" for name in names[:depth])
             levels += _level(base, _directory_rules(os.path.join(top, *names[:depth])))
-        prefix = "".join(f"{name}/" for name in names)
+        prefix = _pattern_path("".join(f"{name}/" for name in names))
         if prefix and _levels_exclude(levels, prefix):
             logger.warning(
                 "%s is ignored by the Git rules of the work tree at %s, "
@@ -227,6 +270,7 @@ class _IgnoreRules:
 
     def excludes(self, path: str) -> bool:
         """Whether ``path``, root-relative and ending in ``/`` for a directory, is excluded."""
+        path = _pattern_path(path)
         return self.root.match_file(path) or _levels_exclude(
             self.levels, self.prefix + path
         )
@@ -252,6 +296,16 @@ def _has_private_key_header(source: str) -> bool:
     return False
 
 
+def _has_encoded_private_key_header(source: str) -> bool:
+    """Whether ``source`` holds a private key's PEM header or footer in base64.
+
+    Kubernetes Secrets and kubeconfig files carry keys this way. The label is
+    looked for in its encoded form, in the text with every gap closed, so
+    neither what comes before the key nor how the run is wrapped can hide it.
+    """
+    return _BASE64_KEY_LABEL.search(_BASE64_GAP.sub("", source)) is not None
+
+
 def load_source_snapshot(
     file_path: str,
     language: str | None,
@@ -261,10 +315,10 @@ def load_source_snapshot(
 
     Returns ``None`` for anything that must not be uploaded: an unsupported or
     non-text language, a non-regular file, more than ``MAX_SOURCE_BYTES``, a
-    NUL byte, invalid UTF-8, a PEM private-key header, or bytes that no longer
-    hash to ``expected_hash``. The key check reads content, so no ignore-file
-    negation re-includes such a file, and a document that only quotes a key
-    header is skipped too.
+    NUL byte, invalid UTF-8, a PEM private-key header (plain or in base64), or
+    bytes that no longer hash to ``expected_hash``. The key check reads
+    content, so no ignore-file negation re-includes such a file, and a document
+    that only quotes a key header is skipped too.
     """
     if language not in SUPPORTED_TEXT_LANGUAGES:
         return None
@@ -287,7 +341,7 @@ def load_source_snapshot(
     except UnicodeDecodeError:
         return None
 
-    if _has_private_key_header(source):
+    if _has_private_key_header(source) or _has_encoded_private_key_header(source):
         logger.warning(
             "Skipping %s: its source contains a private key header", file_path
         )
@@ -311,6 +365,39 @@ def _detect_language(file_path: str) -> str | None:
         if basename.endswith(suffix):
             return SUPPORTED_LANGUAGES[suffix]
     return None
+
+
+_STRING_LIST = TypeAdapter(list[str])
+_STRING_MAP = TypeAdapter(dict[str, str])
+
+
+def _cached_analysis(row: tuple[Any, ...]) -> dict[str, Any] | None:
+    """A cache row's fields, or None when they are not what repo-map writes.
+
+    The repository can ship its own cache, so a row is as untrusted as the
+    source: a value of the wrong type would only fail later, while a request
+    is built or the report is written.
+    """
+    if not all(value is None or isinstance(value, str) for value in row):
+        return None
+    try:
+        imports = _STRING_LIST.validate_json(row[3] or "[]")
+        functions = _STRING_LIST.validate_json(row[4] or "[]")
+        _STRING_MAP.validate_json(row[6] or "{}")
+    except ValidationError:
+        return None
+    return {
+        "hash": row[0],
+        "description": row[1] or "",
+        "developer_consideration": row[2] or "",
+        "imports": imports,
+        "functions": functions,
+        "maintenance_flag": row[5] or "Unknown",
+        "critical_dependencies": row[6] or "{}",
+        "architectural_role": row[7] or "Unknown",
+        "refactoring_suggestions": row[8] or "None",
+        "security_assessment": row[9] or "None",
+    }
 
 
 def _process_file(
@@ -371,38 +458,18 @@ def _process_file(
     )
     row = cursor.fetchone()
 
-    if row and row[0] == file_hash:
-        file_info.update(
-            {
-                "hash": file_hash,
-                "description": row[1] or "",
-                "developer_consideration": row[2] or "",
-                "imports": json.loads(row[3]) if row[3] else [],
-                "functions": json.loads(row[4]) if row[4] else [],
-                "maintenance_flag": row[5] or "Unknown",
-                "critical_dependencies": row[6] or "{}",
-                "architectural_role": row[7] or "Unknown",
-                "refactoring_suggestions": row[8] or "None",
-                "security_assessment": row[9] or "None",
-            }
-        )
+    if row and row[0] == file_hash and (analysis := _cached_analysis(row)):
+        file_info.update(analysis)
         return file_info
 
-    try:
-        classes, funcs, consts = get_structure(full_path, language)
-        docstring = get_module_docstring(full_path, language)
-        imports = get_imports(full_path, language)
-    except UnicodeDecodeError as exc:
-        logger.warning("Cannot decode source file %s as UTF-8: %s", full_path, exc)
-        file_info["source_eligible"] = False
-        return file_info
+    outline = outline_source(snapshot.source, language, full_path)
     file_info.update(
         {
-            "classes": classes,
-            "functions": funcs,
-            "constants": consts,
-            "imports": imports,
-            "description": docstring,
+            "classes": outline.classes,
+            "functions": outline.functions,
+            "constants": outline.constants,
+            "imports": outline.imports,
+            "description": outline.docstring,
             "hash": file_hash,
         }
     )
@@ -412,63 +479,72 @@ def _process_file(
 def summarize_repo(
     root_dir: str, cache_conn: sqlite3.Connection
 ) -> list[dict[str, Any]]:
-    """Summarize the repository by recursively scanning directories and files.
+    """Summarize the repository, each directory followed by everything below it.
 
     Directory candidates are matched with a trailing separator so directory-only
     ignore patterns (``build/``) apply to them, pruning the walk instead of
     emitting an empty node and discarding the subtree one file at a time. A
     pruned directory is never read, its rules files included; each directory
     that is entered adds its own rules (``_IgnoreRules``) for the entries below.
+
+    The walk keeps its own stack, so the depth of the tree is not bounded by
+    Python's recursion limit.
     """
     summary: list[dict[str, Any]] = []
     abs_root_dir = os.path.abspath(root_dir)
 
-    def _scan(
-        current_path: str, relative_dir: str, level: int, rules: _IgnoreRules
-    ) -> None:
+    def entries_in(directory: str) -> Iterator[os.DirEntry[str]]:
         try:
-            with os.scandir(current_path) as directory:
-                entries = [entry for entry in directory if not entry.is_symlink()]
+            with os.scandir(directory) as listing:
+                entries = [entry for entry in listing if not entry.is_symlink()]
         except OSError as exc:
-            logger.warning("Cannot read directory %s: %s", current_path, exc)
-            return
-
+            logger.warning("Cannot read directory %s: %s", directory, exc)
+            return iter(())
         entries.sort(
             key=lambda entry: (
                 not entry.is_dir(follow_symlinks=False),
                 entry.name,
             )
         )
+        return iter(entries)
 
-        for entry in entries:
-            full_path = entry.path
-            is_directory = entry.is_dir(follow_symlinks=False)
-            relative_path = f"{relative_dir}{entry.name}"
-            candidate = f"{relative_path}/" if is_directory else relative_path
-            if rules.excludes(candidate):
-                continue
+    # One frame per open directory: the entries left in it, its root-relative
+    # path, and the rules that apply inside it.
+    stack = [(entries_in(abs_root_dir), "", _IgnoreRules.for_root(abs_root_dir))]
+    while stack:
+        entries, relative_dir, rules = stack[-1]
+        entry = next(entries, None)
+        if entry is None:
+            stack.pop()
+            continue
 
-            if is_directory:
-                summary.append(
-                    {
-                        "name": entry.name,
-                        "path": full_path,
-                        "level": level,
-                        "type": "directory",
-                    }
-                )
-                _scan(
-                    full_path, candidate, level + 1, rules.descend(full_path, candidate)
-                )
-            elif entry.is_file(follow_symlinks=False):
-                summary.append(
-                    _process_file(
-                        full_path,
-                        relative_cache_key(abs_root_dir, full_path),
-                        level,
-                        cache_conn,
-                    )
-                )
+        level = len(stack) - 1
+        full_path = entry.path
+        is_directory = entry.is_dir(follow_symlinks=False)
+        relative_path = f"{relative_dir}{entry.name}"
+        candidate = f"{relative_path}/" if is_directory else relative_path
+        if rules.excludes(candidate):
+            continue
 
-    _scan(abs_root_dir, "", 0, _IgnoreRules.for_root(abs_root_dir))
+        if is_directory:
+            summary.append(
+                {
+                    "name": entry.name,
+                    "path": full_path,
+                    "level": level,
+                    "type": "directory",
+                }
+            )
+            inner_rules = rules.descend(full_path, candidate)
+            stack.append((entries_in(full_path), candidate, inner_rules))
+        elif entry.is_file(follow_symlinks=False):
+            summary.append(
+                _process_file(
+                    full_path,
+                    relative_cache_key(abs_root_dir, full_path),
+                    level,
+                    cache_conn,
+                )
+            )
+
     return summary

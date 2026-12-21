@@ -1,11 +1,13 @@
 """Tests for repository traversal and file metadata."""
 
+import base64
 import builtins
 import hashlib
 import json
 import logging
 import os
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -654,6 +656,146 @@ def test_gitignore_negation_leaves_a_key_bearing_file_ineligible(tmp_path) -> No
     assert files["app.conf"]["source_eligible"] is False
 
 
+# Private keys inside base64 -- issue #41.
+
+
+def _encoded(text: str, width: int | None = None) -> str:
+    """``text`` in base64, wrapped and indented as a YAML block when ``width`` is set."""
+    run = base64.b64encode(text.encode()).decode()
+    if width is None:
+        return run
+    lines = (run[start : start + width] for start in range(0, len(run), width))
+    return "|\n" + "\n".join(f"    {line}" for line in lines)
+
+
+@pytest.mark.parametrize("label", _PRIVATE_KEY_LABELS)
+def test_source_snapshot_rejects_a_base64_encoded_private_key(
+    tmp_path, caplog, label
+) -> None:
+    source = tmp_path / "tls-secret.yaml"
+    source.write_text(
+        f"data:\n  tls.key: {_encoded(_key_as_text(label))}\n", encoding="utf-8"
+    )
+
+    with caplog.at_level(logging.WARNING, logger="repo_map.file_scanner"):
+        snapshot = load_source_snapshot(str(source), "YAML")
+
+    assert snapshot is None
+    assert str(source) in caplog.text
+
+
+@pytest.mark.parametrize("width", [None, 20, 64, 76])
+def test_a_key_behind_its_certificate_in_one_encoded_bundle_is_found(
+    tmp_path, width
+) -> None:
+    certificate = _key_as_text("CERTIFICATE").replace("PLACEHOLDER", "MIIB" * 200)
+    source = tmp_path / "bundle.yaml"
+    source.write_text(
+        f"data:\n  tls.pem: {_encoded(certificate + _key_as_text('PRIVATE KEY'), width)}\n",
+        encoding="utf-8",
+    )
+
+    assert load_source_snapshot(str(source), "YAML") is None
+
+
+@pytest.mark.parametrize("padding", ["", "x", "xx"])
+def test_an_encoded_key_header_is_found_whatever_the_run_length(
+    tmp_path, padding
+) -> None:
+    """The base64 ends in no, one, or two padding characters, or has them cut off."""
+    header = _PEM_BEGIN + "RSA PRIVATE KEY" + _PEM_DASHES + padding
+    for name, run in {
+        "padded.json": _encoded(header),
+        "bare.json": _encoded(header).rstrip("="),
+        "stray.json": _encoded(header + "xxx") + "A",
+    }.items():
+        source = tmp_path / name
+        source.write_text(json.dumps({"key": run}), encoding="utf-8")
+
+        assert load_source_snapshot(str(source), "JSON") is None, name
+
+
+def test_an_encoded_certificate_or_public_key_stays_eligible(tmp_path) -> None:
+    source = tmp_path / "public.yaml"
+    source.write_text(
+        f"data:\n  tls.crt: {_encoded(_key_as_text('CERTIFICATE'))}\n"
+        f"  key.pub: {_encoded(_key_as_text('PUBLIC KEY'), 64)}\n  other: text\n",
+        encoding="utf-8",
+    )
+
+    assert load_source_snapshot(str(source), "YAML") is not None
+
+
+@pytest.mark.parametrize("filler", ["", " ", "  "])
+@pytest.mark.parametrize(
+    "layout",
+    [
+        pytest.param("cert\t{certificate}\nkey\t{key}\n", id="table"),
+        pytest.param("{certificate} and {key}\n", id="prose"),
+        pytest.param("{certificate}\n\nkey\n\n{key}\n", id="paragraphs"),
+    ],
+)
+def test_a_certificate_before_the_key_does_not_shift_it_out_of_sight(
+    tmp_path, layout: str, filler: str
+) -> None:
+    """Base64 without padding runs on into the next word, at any alignment."""
+    certificate = _encoded(_key_as_text("CERTIFICATE") + filler).rstrip("=")
+    source = tmp_path / "keys.txt"
+    source.write_text(
+        layout.format(
+            certificate=certificate, key=_encoded(_key_as_text("PRIVATE KEY"))
+        ),
+        encoding="utf-8",
+    )
+
+    assert load_source_snapshot(str(source), "Text") is None
+
+
+@pytest.mark.parametrize("before", ["\n", "Bag Attributes\n    friendlyName: x\n"])
+def test_an_encoded_key_is_found_when_other_text_comes_first(
+    tmp_path, before: str
+) -> None:
+    source = tmp_path / "secret.yaml"
+    source.write_text(
+        f"tls.key: {_encoded(before + _key_as_text('PRIVATE KEY'))}\n",
+        encoding="utf-8",
+    )
+
+    assert load_source_snapshot(str(source), "YAML") is None
+
+
+@pytest.mark.parametrize("width", [20, 64])
+@pytest.mark.parametrize(
+    "line_break",
+    [
+        pytest.param("\\n", id="escaped"),
+        pytest.param('"\n    "', id="adjacent-literals"),
+        pytest.param("' +\n    '", id="concatenated"),
+        pytest.param("\n# ", id="hash-comment"),
+        pytest.param("\n// ", id="slash-comment"),
+        pytest.param("\\\n   ", id="yaml-fold"),
+    ],
+)
+def test_an_encoded_bundle_split_over_source_lines_is_found(
+    tmp_path, line_break: str, width: int
+) -> None:
+    run = _encoded(_key_as_text("CERTIFICATE") + _key_as_text("PRIVATE KEY"))
+    lines = (run[start : start + width] for start in range(0, len(run), width))
+    source = tmp_path / "bundle.txt"
+    source.write_text(f"'{line_break.join(lines)}'\n", encoding="utf-8")
+
+    assert load_source_snapshot(str(source), "Text") is None
+
+
+def test_encoded_text_that_only_mentions_a_private_key_stays_eligible(tmp_path) -> None:
+    source = tmp_path / "note.txt"
+    source.write_text(
+        _encoded("Keep the PRIVATE KEY out of the repository."), encoding="utf-8"
+    )
+
+    assert load_source_snapshot(str(source), "Text") is not None
+
+
 # Credential suffixes under any prefix -- issue #32.
 
 
@@ -1264,3 +1406,92 @@ def test_an_unreadable_root_gitignore_is_skipped_with_a_warning(
     assert files["app.json"]["source_eligible"] is True
     assert "app.conf" not in files
     assert str(rules) in caplog.text
+
+
+def test_ignore_rules_reach_below_a_directory_with_a_line_break_in_its_name(
+    tmp_path,
+) -> None:
+    """Git ignores these files too: a line break in a name is nothing special."""
+    odd = "a\nb"
+    _write_tree(
+        tmp_path,
+        {
+            ".gitignore": "*.key.json\n/a*/private/\n",
+            f"{odd}/.gitignore": "*.local.json\n",
+            f"{odd}/app.json": "{}\n",
+            f"{odd}/settings.ini": "[a]\n",
+            f"{odd}/node_modules/x.js": "x;\n",
+            f"{odd}/one.key.json": "{}\n",
+            f"{odd}/private/x.json": "{}\n",
+            f"{odd}/deep\ner/two.local.json": "{}\n",
+        },
+    )
+
+    files = _scan_files(tmp_path)
+
+    assert sorted(path for path in files if path.startswith(odd)) == [
+        f"{odd}/.gitignore",
+        f"{odd}/app.json",
+    ]
+
+
+def test_an_enclosing_work_trees_rules_reach_a_target_below_a_line_break(
+    tmp_path,
+) -> None:
+    target = tmp_path / "a\nb" / "target"
+    (tmp_path / ".git").mkdir()
+    _write_tree(tmp_path, {".gitignore": "*.local.json\n"})
+    _write_tree(target, {"app.json": "{}\n", "app.local.json": "{}\n"})
+
+    assert sorted(_scan_files(target)) == ["app.json"]
+
+
+def test_a_tree_deeper_than_the_recursion_limit_is_scanned(tmp_path) -> None:
+    depth = 150
+    _write_tree(tmp_path, {"a/" * depth + "mod.py": "X = 1\n"})
+    frame, frames = sys._getframe(), 0
+    while frame is not None:
+        frame, frames = frame.f_back, frames + 1
+
+    limit = sys.getrecursionlimit()
+    sys.setrecursionlimit(frames + depth)
+    try:
+        files = _scan_files(tmp_path)
+    finally:
+        sys.setrecursionlimit(limit)
+
+    assert files["a/" * depth + "mod.py"]["level"] == depth
+
+
+@pytest.mark.parametrize(
+    ("column", "value"),
+    [
+        ("imports", "{"),
+        ("imports", '["os", 7]'),
+        ("imports", '{"os": 1}'),
+        ("functions", "[" * 200_000),
+        ("critical_dependencies", "[1]"),
+        ("critical_dependencies", '{"os": ["nested"]}'),
+        ("description", b"\x00\x01"),
+    ],
+)
+def test_a_cached_row_repo_map_could_not_have_written_reads_as_a_miss(
+    tmp_path, column: str, value: str | bytes
+) -> None:
+    source = tmp_path / "sample.py"
+    source.write_text('"""From the source."""\nimport os\n', encoding="utf-8")
+    connection = load_cache(str(tmp_path))
+    sha256 = hashlib.sha256(source.read_bytes()).hexdigest()
+    _seed_cache_row(connection, "sample.py", sha256, "From the cache")
+    connection.execute(f"UPDATE cache SET {column} = ?", (value,))
+
+    (file_data,) = [
+        item
+        for item in summarize_repo(str(tmp_path), connection)
+        if item["name"] == "sample.py"
+    ]
+    connection.close()
+
+    assert file_data["description"] == "From the source."
+    assert file_data["imports"] == ["os"]
+    assert "critical_dependencies" not in file_data

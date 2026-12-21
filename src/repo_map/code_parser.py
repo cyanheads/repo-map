@@ -1,9 +1,15 @@
-"""Parses code files to extract structure, docstrings, and imports."""
+"""Extracts a source file's structure, imports, and docstring from its text.
+
+The text comes from the analyzed repository, so every rule here runs in time
+linear in it: no input may stall a scan, and none may abort one.
+"""
 
 import ast
 import logging
 import re
+import warnings
 from collections.abc import Iterable, Iterator
+from dataclasses import dataclass, field
 
 logger = logging.getLogger(__name__)
 
@@ -26,10 +32,10 @@ _MEMBER_MODIFIER = (
     r"|virtual|synchronized|native|async|unsafe|extern|partial|readonly|new)"
 )
 
-# "modifiers [return type] name(" — the return type is absent on constructors.
-_MEMBER_PATTERN = re.compile(
-    rf"^\s*(?:{_MEMBER_MODIFIER}\s+)+(?:[\w.<>\[\],?\s]+\s+)?(\w+)\s*\("
-)
+# "modifier ... name(", capturing everything between the first modifier and the
+# parenthesis: further modifiers, a return type unless it is a constructor, and
+# the name, which `_member_name()` takes off the end.
+_MEMBER_HEAD = re.compile(rf"\s*+{_MEMBER_MODIFIER}\s++([\w.<>\[\],?\s]++)\(")
 
 # Modifiers that may precede a class declaration in Java, C#, or ECMAScript.
 _CLASS_MODIFIER = (
@@ -49,12 +55,15 @@ _CLASS_PATTERN = re.compile(
     r"class\s+(?!extends\b|implements\b)(\w+)"
 )
 
-# "modifiers name(params): Type {" — the body brace separates a declaration from
-# a call site, and the optional annotation covers TypeScript return types.
-_JS_METHOD_PATTERN = re.compile(
-    r"^\s*(?:(?:public|private|protected|static|readonly|override|abstract|async"
-    r"|get|set|\*)\s+)*([A-Za-z_$][\w$]*)\s*(?:<[^>]*>)?\s*\(.*\)\s*(?::[^{;]+)?\{"
+# "modifiers name<T>(", the start of a JavaScript or TypeScript method.
+_JS_METHOD_HEAD = re.compile(
+    r"\s*+(?:(?:public|private|protected|static|readonly|override|abstract|async"
+    r"|get|set|\*)\s++)*([A-Za-z_$][\w$]*+)\s*+(?:<[^>]*+>\s*+)?\("
 )
+
+# What comes between a method's last ")" and its body brace: nothing, or a
+# TypeScript return type.
+_JS_SIGNATURE_END = re.compile(r"\)\s*+(?::.|\Z)", re.DOTALL)
 
 # Keywords that open a braced block and would otherwise read as a method.
 _JS_BLOCK_KEYWORDS = frozenset(
@@ -67,42 +76,159 @@ _JS_CONSTANT_PATTERN = re.compile(r"const\s+(\w+)\s*=")
 _JAVA_CONSTANT_PATTERN = re.compile(r"public\s+static\s+final\s+\w+\s+(\w+)\s*=")
 _CSHARP_CONSTANT_PATTERN = re.compile(r"public\s+const\s+\w+\s+(\w+)\s*=")
 
-# A string literal, a line comment, or a block comment. Matching left to right
-# gives whichever opens first precedence, so a quote inside a comment and a
-# comment marker inside a string are both inert. The captured alternative is a
-# block comment the line leaves open.
-_NOISE_PATTERN = re.compile(
-    r"""(?:'(?:\\.|[^'\\])*'          # single-quoted string
-        |"(?:\\.|[^"\\])*"            # double-quoted string
-        |`(?:\\.|[^`\\])*`            # template literal
-        |//.*                         # line comment
-        |/\*(?:[^*]|\*(?!/))*\*/)     # block comment closed on this line
-        |(/\*.*)                      # block comment left open
-    """,
-    re.VERBOSE,
+# Module specifiers reach the quoted string directly on a side-effect import
+# ("import './polyfills'") and through a "from" clause otherwise, including on
+# an "export … from" re-export. The trailing semicolon is optional.
+_MODULE_SPECIFIER = re.compile(
+    r"^\s*+(?:import|export)\s(?:\s*+|[^'\"]*?\sfrom\s++)['\"]([^'\"]+)['\"]"
 )
+
+_IMPORT_PATTERNS = {
+    "Java": re.compile(r"^\s*import\s+(?:static\s+)?([\w.]+\*?)\s*;?"),
+    "JavaScript": _MODULE_SPECIFIER,
+    "TypeScript": _MODULE_SPECIFIER,
+    "C#": re.compile(r"using\s+([\w\.]+);"),
+    "PHP": re.compile(r"use\s+([\w\\]+);"),
+}
+
+# The openings `_strip_noise()` acts on, and a complete string per quote.
+_NOISE_START = re.compile(r"['\"`]|//|/\*")
+_CLOSED_STRING = {
+    quote: re.compile(rf"{quote}(?:\\.|[^{quote}\\])*+{quote}") for quote in "'\"`"
+}
+
+type _Structure = tuple[dict[str, list[str]], list[str], list[str]]
+
+
+@dataclass(frozen=True, slots=True)
+class SourceOutline:
+    """What a file declares and imports; a part its language has no rule for is empty."""
+
+    classes: dict[str, list[str]] = field(default_factory=dict)
+    """Method names by class name."""
+    functions: list[str] = field(default_factory=list)
+    constants: list[str] = field(default_factory=list)
+    imports: list[str] = field(default_factory=list)
+    docstring: str = ""
+
+
+def outline_source(source: str, language: str, path: str) -> SourceOutline:
+    """Extract what ``source`` declares and imports, by its language's rules.
+
+    Never raises for the content: Python that does not parse yields an empty
+    outline and one warning, which is all ``path`` is used for.
+    """
+    text = source.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    if language == "Python":
+        return _outline_python(text, path)
+
+    lines = text.split("\n")
+    match language:
+        case "Java":
+            structure = _braced_structure(lines, _JAVA_CONSTANT_PATTERN)
+        case "C#":
+            structure = _braced_structure(lines, _CSHARP_CONSTANT_PATTERN)
+        case "JavaScript" | "TypeScript":
+            structure = _javascript_structure(lines)
+        case _:
+            structure = {}, [], []
+    classes, functions, constants = structure
+
+    imports: list[str] = []
+    if pattern := _IMPORT_PATTERNS.get(language):
+        imports = [match[1] for line in lines if (match := pattern.search(line))]
+    docstring = _extract_header_comment(text) if language in _COMMENT_LANGUAGES else ""
+    return SourceOutline(classes, functions, constants, imports, docstring)
+
+
+def _outline_python(source: str, path: str) -> SourceOutline:
+    """Outline a Python file from its syntax tree.
+
+    Besides a syntax error, the parser raises `RecursionError` or `MemoryError`
+    on expressions nested past its limits. Its own warnings, such as one per
+    invalid escape sequence, concern the analyzed code and are dropped.
+    """
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            tree = ast.parse(source, filename=path)
+    except (SyntaxError, RecursionError, MemoryError) as exc:
+        logger.warning(
+            "Cannot parse %s as Python (%s); its structure and imports are left out.",
+            path,
+            exc,
+        )
+        return SourceOutline()
+
+    outline = SourceOutline(docstring=ast.get_docstring(tree) or "")
+    for node in tree.body:
+        match node:
+            case ast.ClassDef():
+                outline.classes[node.name] = [
+                    member.name
+                    for member in node.body
+                    if isinstance(member, ast.FunctionDef | ast.AsyncFunctionDef)
+                ]
+            case ast.FunctionDef() | ast.AsyncFunctionDef():
+                outline.functions.append(node.name)
+            case ast.Assign():
+                outline.constants.extend(
+                    target.id
+                    for target in node.targets
+                    if isinstance(target, ast.Name) and target.id.isupper()
+                )
+            case ast.Import():
+                outline.imports.extend(alias.name for alias in node.names)
+            case ast.ImportFrom():
+                module = node.module or ""
+                outline.imports.extend(f"{module}.{alias.name}" for alias in node.names)
+    return outline
 
 
 def _strip_noise(line: str, in_block_comment: bool) -> tuple[str, bool]:
-    """Blanks a line's strings and comments, carrying block-comment state."""
+    """Drop a line's strings and comments, carrying block-comment state.
+
+    Whichever opens first wins, so a quote inside a comment and a comment
+    marker inside a string are both inert. A quote with no partner on the line
+    stays as code. Every later quote of that kind is then unpartnered too (it
+    was escaped in the text already searched), so each kind is searched to the
+    end of the line at most once.
+    """
+    position = 0
     if in_block_comment:
         end = line.find("*/")
         if end == -1:
             return "", True
-        line = line[end + len("*/") :]
+        position = end + len("*/")
 
-    opened = False
-
-    def blank(match: re.Match[str]) -> str:
-        nonlocal opened
-        opened = match.group(1) is not None
-        return ""
-
-    return _NOISE_PATTERN.sub(blank, line), opened
+    code: list[str] = []
+    unpartnered: set[str] = set()
+    search_from = position
+    while opening := _NOISE_START.search(line, search_from):
+        token, start = opening[0], opening.start()
+        if token == "//":
+            code.append(line[position:start])
+            return "".join(code), False
+        if token == "/*":
+            code.append(line[position:start])
+            end = line.find("*/", opening.end())
+            if end == -1:
+                return "".join(code), True
+            position = search_from = end + len("*/")
+        elif token not in unpartnered and (
+            string := _CLOSED_STRING[token].match(line, start)
+        ):
+            code.append(line[position:start])
+            position = search_from = string.end()
+        else:
+            unpartnered.add(token)
+            search_from = opening.end()
+    code.append(line[position:])
+    return "".join(code), False
 
 
 def _iter_code_lines(lines: Iterable[str]) -> Iterator[str]:
-    """Yields each line with its strings and comments blanked out."""
+    """Yield each line without its strings and comments."""
     in_block_comment = False
     for line in lines:
         code, in_block_comment = _strip_noise(line, in_block_comment)
@@ -110,48 +236,39 @@ def _iter_code_lines(lines: Iterable[str]) -> Iterator[str]:
 
 
 def _net_brace_change(code: str) -> int:
-    """Counts the brace depth change of a line already stripped of noise."""
+    """Count the brace depth change of a line already stripped of noise."""
     return code.count("{") - code.count("}")
 
 
-def get_python_structure(
-    file_path: str,
-) -> tuple[dict[str, list[str]], list[str], list[str]]:
-    """Extracts classes, functions, and constants from a Python file."""
-    try:
-        with open(file_path, encoding="utf-8") as file:
-            tree = ast.parse(file.read())
-    except (SyntaxError, OSError) as e:
-        logger.error("Error parsing %s: %s", file_path, e)
-        return {}, [], []
-
-    classes = {}
-    functions = []
-    constants = []
-
-    for node in ast.iter_child_nodes(tree):
-        if isinstance(node, ast.ClassDef):
-            classes[node.name] = [
-                n.name
-                for n in node.body
-                if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef)
-            ]
-        elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
-            functions.append(node.name)
-        elif isinstance(node, ast.Assign):
-            constants.extend(
-                target.id
-                for target in node.targets
-                if isinstance(target, ast.Name) and target.id.isupper()
-            )
-
-    return classes, functions, constants
+def _member_name(code: str) -> str | None:
+    """The Java or C# member a line declares: the last word before its parenthesis."""
+    head = _MEMBER_HEAD.match(code)
+    if head is None:
+        return None
+    name = head[1].split()[-1]
+    return name if re.fullmatch(r"\w+", name) else None
 
 
-def _get_braced_structure(
-    file_path: str, language: str, constant_pattern: re.Pattern[str]
-) -> tuple[dict[str, list[str]], list[str], list[str]]:
-    """Extracts classes, methods, and constants from a Java or C# file.
+def _js_method_name(code: str) -> str | None:
+    """The method a JavaScript or TypeScript line declares.
+
+    A body brace has to follow the parameters, with at most a return type
+    between, which is what separates a declaration from a call. Each brace is
+    checked against the text since the last brace or semicolon before it.
+    """
+    head = _JS_METHOD_HEAD.match(code)
+    if head is None or head[1] in _JS_BLOCK_KEYWORDS:
+        return None
+    *before_braces, _ = code[head.end() :].split("{")
+    if any(_JS_SIGNATURE_END.search(text.rpartition(";")[2]) for text in before_braces):
+        return head[1]
+    return None
+
+
+def _braced_structure(
+    lines: Iterable[str], constant_pattern: re.Pattern[str]
+) -> _Structure:
+    """Extract classes, methods, and constants from Java or C# lines.
 
     Class scope closes on the brace that ends the class body, so a member
     declared past it is reported as a top-level function.
@@ -164,57 +281,32 @@ def _get_braced_structure(
     class_depth = 0
     class_body_opened = False
     depth = 0
-    try:
-        with open(file_path, encoding="utf-8") as file:
-            for code in _iter_code_lines(file):
-                class_match = _CLASS_PATTERN.search(code)
-                if class_match:
-                    current_class = class_match.group(1)
-                    classes[class_match.group(1)] = []
-                    class_depth = depth
-                    depth += _net_brace_change(code)
-                    class_body_opened = depth > class_depth
-                    continue
+    for code in _iter_code_lines(lines):
+        if class_match := _CLASS_PATTERN.search(code):
+            current_class = class_match[1]
+            classes[class_match[1]] = []
+            class_depth = depth
+            depth += _net_brace_change(code)
+            class_body_opened = depth > class_depth
+            continue
 
-                method_match = _MEMBER_PATTERN.search(code)
-                if method_match and current_class:
-                    classes[current_class].append(method_match.group(1))
-                elif method_match:
-                    functions.append(method_match.group(1))
-                constant_match = constant_pattern.search(code)
-                if constant_match:
-                    constants.append(constant_match.group(1))
+        if name := _member_name(code):
+            (classes[current_class] if current_class else functions).append(name)
+        if constant_match := constant_pattern.search(code):
+            constants.append(constant_match[1])
 
-                depth += _net_brace_change(code)
-                if current_class:
-                    if depth > class_depth:
-                        class_body_opened = True
-                    elif class_body_opened:
-                        current_class = None
-    except OSError as e:
-        logger.error("Error reading %s file %s: %s", language, file_path, e)
+        depth += _net_brace_change(code)
+        if current_class:
+            if depth > class_depth:
+                class_body_opened = True
+            elif class_body_opened:
+                current_class = None
 
     return classes, functions, constants
 
 
-def get_java_structure(
-    file_path: str,
-) -> tuple[dict[str, list[str]], list[str], list[str]]:
-    """Extracts classes, methods, and constants from a Java file."""
-    return _get_braced_structure(file_path, "Java", _JAVA_CONSTANT_PATTERN)
-
-
-def get_csharp_structure(
-    file_path: str,
-) -> tuple[dict[str, list[str]], list[str], list[str]]:
-    """Extracts classes, methods, and constants from a C# file."""
-    return _get_braced_structure(file_path, "C#", _CSHARP_CONSTANT_PATTERN)
-
-
-def get_javascript_structure(
-    file_path: str,
-) -> tuple[dict[str, list[str]], list[str], list[str]]:
-    """Extracts classes, functions, and constants from a JavaScript file."""
+def _javascript_structure(lines: Iterable[str]) -> _Structure:
+    """Extract classes, functions, and constants from JavaScript or TypeScript lines."""
     classes: dict[str, list[str]] = {}
     functions: list[str] = []
     constants: list[str] = []
@@ -223,47 +315,34 @@ def get_javascript_structure(
     class_depth = 0
     class_body_opened = False
     depth = 0
-    try:
-        with open(file_path, encoding="utf-8") as file:
-            for code in _iter_code_lines(file):
-                class_match = _CLASS_PATTERN.search(code)
-                if class_match:
-                    current_class = class_match.group(1)
-                    classes[class_match.group(1)] = []
-                    class_depth = depth
-                    depth += _net_brace_change(code)
-                    class_body_opened = depth > class_depth
-                    continue
+    for code in _iter_code_lines(lines):
+        if class_match := _CLASS_PATTERN.search(code):
+            current_class = class_match[1]
+            classes[class_match[1]] = []
+            class_depth = depth
+            depth += _net_brace_change(code)
+            class_body_opened = depth > class_depth
+            continue
 
-                method_match = _JS_METHOD_PATTERN.search(code)
-                if (
-                    current_class
-                    and method_match
-                    and method_match.group(1) not in _JS_BLOCK_KEYWORDS
-                ):
-                    classes[current_class].append(method_match.group(1))
-                else:
-                    func_match = _JS_FUNCTION_PATTERN.search(code)
-                    if func_match:
-                        functions.append(func_match.group(1))
-                constant_match = _JS_CONSTANT_PATTERN.search(code)
-                if constant_match:
-                    constants.append(constant_match.group(1))
+        if current_class and (name := _js_method_name(code)):
+            classes[current_class].append(name)
+        elif function_match := _JS_FUNCTION_PATTERN.search(code):
+            functions.append(function_match[1])
+        if constant_match := _JS_CONSTANT_PATTERN.search(code):
+            constants.append(constant_match[1])
 
-                depth += _net_brace_change(code)
-                if current_class:
-                    if depth > class_depth:
-                        class_body_opened = True
-                    elif class_body_opened:
-                        current_class = None
-    except OSError as e:
-        logger.error("Error reading JavaScript file %s: %s", file_path, e)
+        depth += _net_brace_change(code)
+        if current_class:
+            if depth > class_depth:
+                class_body_opened = True
+            elif class_body_opened:
+                current_class = None
 
     return classes, functions, constants
 
 
 def _extract_block_comment(lines: list[str]) -> str:
-    """Reads a leading ``/** … */`` block, stripping its gutter characters."""
+    """Read a leading ``/** … */`` block, stripping its gutter characters."""
     body: list[str] = []
     for offset, line in enumerate(lines):
         text = line.strip()
@@ -281,7 +360,7 @@ def _extract_block_comment(lines: list[str]) -> str:
 
 
 def _extract_header_comment(content: str) -> str:
-    """Extracts a file's leading comment header, stopping where it ends."""
+    """Extract a file's leading comment header, stopping where it ends."""
     lines = content.splitlines()
     start = 0
     while start < len(lines) and not lines[start].strip():
@@ -304,90 +383,3 @@ def _extract_header_comment(content: str) -> str:
         if text:
             body.append(text)
     return " ".join(body)
-
-
-def get_module_docstring(file_path: str, language: str) -> str:
-    """
-    Extracts the module-level docstring or comments from a file.
-    """
-    if language == "Python":
-        try:
-            with open(file_path, encoding="utf-8") as file:
-                tree = ast.parse(file.read())
-            return ast.get_docstring(tree) or ""
-        except (SyntaxError, OSError) as e:
-            logger.error("Error getting docstring from %s: %s", file_path, e)
-            return ""
-    if language in _COMMENT_LANGUAGES:
-        try:
-            with open(file_path, encoding="utf-8") as file:
-                return _extract_header_comment(file.read())
-        except OSError as e:
-            logger.error("Error reading comments from %s: %s", file_path, e)
-            return ""
-    return ""
-
-
-def get_imports(file_path: str, language: str) -> list[str]:
-    """Extracts import statements from a file based on its language."""
-    if language == "Python":
-        try:
-            with open(file_path, encoding="utf-8") as file:
-                tree = ast.parse(file.read())
-        except (SyntaxError, OSError) as e:
-            logger.error("Error parsing imports from %s: %s", file_path, e)
-            return []
-
-        imports: list[str] = []
-        for node in ast.iter_child_nodes(tree):
-            if isinstance(node, ast.Import):
-                imports.extend(alias.name for alias in node.names)
-            elif isinstance(node, ast.ImportFrom):
-                module = node.module or ""
-                imports.extend(f"{module}.{alias.name}" for alias in node.names)
-        return imports
-
-    # Module specifiers reach the quoted string directly on a side-effect import
-    # ("import './polyfills'") and through a "from" clause otherwise, including
-    # on an "export … from" re-export. The trailing semicolon is optional.
-    module_specifier = re.compile(
-        r"^\s*(?:import|export)\s+(?:[^'\"]*?\s+from\s+)?['\"]([^'\"]+)['\"]"
-    )
-    import_patterns = {
-        "Java": re.compile(r"^\s*import\s+(?:static\s+)?([\w.]+\*?)\s*;?"),
-        "JavaScript": module_specifier,
-        "TypeScript": module_specifier,
-        "C#": re.compile(r"using\s+([\w\.]+);"),
-        "PHP": re.compile(r"use\s+([\w\\]+);"),
-    }
-    pattern = import_patterns.get(language)
-    if not pattern:
-        return []
-
-    imports = []
-    try:
-        with open(file_path, encoding="utf-8") as file:
-            for line in file:
-                match = pattern.search(line)
-                if match:
-                    imports.append(match.group(1))
-    except OSError as e:
-        logger.error("Error reading imports from %s: %s", file_path, e)
-    return imports
-
-
-def get_structure(
-    file_path: str, language: str
-) -> tuple[dict[str, list[str]], list[str], list[str]]:
-    """
-    Extracts structure from a file based on its language.
-    """
-    if language == "Python":
-        return get_python_structure(file_path)
-    if language == "Java":
-        return get_java_structure(file_path)
-    if language in ("JavaScript", "TypeScript"):
-        return get_javascript_structure(file_path)
-    if language == "C#":
-        return get_csharp_structure(file_path)
-    return {}, [], []
