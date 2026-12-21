@@ -5,7 +5,7 @@ Provides a CLI for generating a structured summary of a software repository and
 enhancing it with AI-generated documentation hints.
 """
 
-import asyncio
+import io
 import logging
 import sys
 
@@ -22,6 +22,10 @@ def run_main() -> int:
     exits with it.
     """
     setup_logging()
+    # Redirected output takes the platform's encoding, which can lack a file
+    # name's characters. stderr already escapes those; make stdout match.
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        sys.stdout.reconfigure(errors="backslashreplace")
 
     # Deferred deliberately: importing the application constructs the settings
     # singleton and the shared rate limiter, so an invalid `API_SEMAPHORE_LIMIT`
@@ -35,9 +39,9 @@ def run_main() -> int:
         return 1
 
     try:
-        return asyncio.run(RepoMapApp().run())
+        return RepoMapApp().run()
     except KeyboardInterrupt:
-        logger.warning("\nProcess interrupted by user. Exiting.")
+        logger.warning("Process interrupted by user. Exiting.")
         return 130
     except Exception:
         logger.error("An unexpected error occurred:", exc_info=True)

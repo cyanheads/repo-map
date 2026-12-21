@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import sqlite3
+import sys
 from collections.abc import Sequence
 from contextlib import closing
 from dataclasses import dataclass
@@ -15,6 +16,7 @@ from tqdm import tqdm
 
 from repo_map.cache_manager import (
     CacheError,
+    cache_error,
     load_cache,
     load_cache_snapshot,
     prune_cache,
@@ -35,6 +37,7 @@ from repo_map.report_generator import (
     save_json_map,
     save_markdown_map,
 )
+from repo_map.untrusted import printable
 
 logger = logging.getLogger(__name__)
 
@@ -74,13 +77,17 @@ class UploadPlan:
         return sum(item["size_bytes"] for item in self.pending)
 
     def summary(self, model: str) -> str:
-        """State what leaves the machine, in the one line the prompt, ``-y``, and ``--dry-run`` share."""
+        """State what leaves the machine, in the one line the prompt, ``-y``, and ``--dry-run`` share.
+
+        The model can come from a ``.env`` file the repository ships, so it is
+        escaped: it must not be able to rewrite the line the user agrees to.
+        """
         kept = (
             "1 file with a current cached analysis keeps it; its source is not sent."
             if self.kept == 1
             else f"{self.kept} files with a current cached analysis keep it; their source is not sent."
         )
-        return f"repo-map will send the full text of {_files(len(self.pending))} ({self.size_bytes / 1024:.1f} KiB) to OpenRouter ({model}), plus the repository's file and directory names and short notes on related files. {kept}"
+        return f"repo-map will send the full text of {_files(len(self.pending))} ({self.size_bytes / 1024:.1f} KiB) to OpenRouter ({printable(model)}), plus the repository's file and directory names and short notes on related files. {kept}"
 
 
 def plan_upload(
@@ -112,7 +119,11 @@ def plan_upload(
             "SELECT hash, model, contract_version FROM cache WHERE path = ?",
             (item["rel_path"],),
         )
-        if cursor.fetchone() == (item.get("hash", ""), *analysis_inputs):
+        row = cursor.fetchone()
+        # Only a row the scan could read gives an item this field; one it
+        # rejected leaves no analysis to reuse, whatever its identity says.
+        readable = "critical_dependencies" in item
+        if readable and row == (item.get("hash", ""), *analysis_inputs):
             kept += 1
         else:
             pending.append(item)
@@ -127,7 +138,7 @@ class RepoMapApp:
         self.args: argparse.Namespace | None = None
         self.cache_conn: sqlite3.Connection | None = None
 
-    async def run(self) -> int:
+    def run(self) -> int:
         """Execute the CLI flow and return the process exit status.
 
         The repository is scanned before anything is sent, against an in-memory
@@ -135,6 +146,10 @@ class RepoMapApp:
         nothing reaches the target before the user agrees. The real cache opens
         after consent, and the analysis pass sends exactly the files the prompt
         counted. ``--dry-run`` lists those files and stops.
+
+        Only the analysis pass runs in an event loop. The scan and the prompt
+        block, and inside a loop the first Ctrl-C would only ask the blocked
+        task to cancel; out here it raises `KeyboardInterrupt` at once.
         """
         setup_logging()
         self.args = args = self._parse_args()
@@ -163,7 +178,7 @@ class RepoMapApp:
         if args.dry_run:
             print(plan.summary(model_name))
             for item in plan.pending:
-                print(f"{item['size_bytes']}\t{item['rel_path']}")
+                print(f"{item['size_bytes']}\t{printable(item['rel_path'])}")
             return 0
 
         if plan.pending:
@@ -183,7 +198,10 @@ class RepoMapApp:
             return 1
 
         try:
-            return await self._process_repository(structure, plan, model_name)
+            return asyncio.run(self._process_repository(structure, plan, model_name))
+        except sqlite3.Error as exc:
+            logger.error("%s", cache_error(args.repository_path, exc))
+            return 1
         finally:
             cache_conn.close()
 
@@ -197,9 +215,13 @@ class RepoMapApp:
         # Under --dry-run, stdout is the listing alone.
         if not self.args.dry_run:
             logger.info("Generating repository summary...")
-        with closing(load_cache_snapshot(self.args.repository_path)) as snapshot:
-            structure = summarize_repo(self.args.repository_path, snapshot)
-            return structure, plan_upload(snapshot, structure, model_name)
+        repository_path = self.args.repository_path
+        with closing(load_cache_snapshot(repository_path)) as snapshot:
+            try:
+                structure = summarize_repo(repository_path, snapshot)
+                return structure, plan_upload(snapshot, structure, model_name)
+            except sqlite3.Error as exc:
+                raise cache_error(repository_path, exc) from exc
 
     async def _process_repository(
         self, structure: list[dict[str, Any]], plan: UploadPlan, model_name: str
@@ -228,7 +250,7 @@ class RepoMapApp:
             return 1
         self._prune_orphaned_cache_entries(structure)
 
-        logger.info("\nUpdated Repository Map:")
+        logger.info("Updated Repository Map:")
         print_tree(structure)
 
         status = 0
@@ -312,10 +334,10 @@ class RepoMapApp:
                             fatal = fatal or exc
                             continue
                         if outcome is AnalysisOutcome.SUCCESS:
-                            tqdm.write(f"Processed: {file['name']}")
+                            self._report_progress("Processed", file)
                             self._update_cache_for_file(file)
                         else:
-                            tqdm.write(f"Not analyzed: {file['name']}")
+                            self._report_progress("Not analyzed", file)
                             unanalyzed += 1
                         progress.update()
                     if fatal is not None:
@@ -327,6 +349,11 @@ class RepoMapApp:
                     task.cancel()
                 await asyncio.gather(*in_flight, return_exceptions=True)
         return unanalyzed
+
+    @staticmethod
+    def _report_progress(outcome: str, file: dict[str, Any]) -> None:
+        """Note one file's outcome above the progress bar, on the bar's own stream."""
+        tqdm.write(f"{outcome}: {printable(file['name'])}", file=sys.stderr)
 
     def _prune_orphaned_cache_entries(self, structure: list[dict[str, Any]]) -> None:
         """Drop cache rows that no file in this scan claims.
@@ -397,7 +424,9 @@ class RepoMapApp:
         """Show the rendered upload disclosure and ask for consent.
 
         Consent must be explicit: an empty answer takes the `[y/N]` default and
-        declines, so a stray newline on stdin cannot approve an upload.
+        declines, so a stray newline on stdin cannot approve an upload, and so
+        does end of file. Ctrl-C ends the run rather than declining: it leaves
+        here as `KeyboardInterrupt`, which `run_main()` reports.
         """
         while True:
             try:
@@ -407,9 +436,12 @@ class RepoMapApp:
                 if user_input in ("", "n", "no"):
                     return False
                 print("Invalid input. Please enter 'y' or 'n'.")
-            except (EOFError, KeyboardInterrupt):
+            except EOFError:
                 print("\nOperation cancelled.")
                 return False
+            except KeyboardInterrupt:
+                print()  # The prompt left the cursor at the end of its line.
+                raise
 
     def _get_output_path(self) -> str:
         """Resolve the output path for the Markdown report."""

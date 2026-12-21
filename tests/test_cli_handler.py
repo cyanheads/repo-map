@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -219,12 +220,12 @@ def _run_app(
 
     Goes through the real argument parser and ``RepoMapApp.run()``, so the
     order of the key check, scan, consent, and cache opening is the shipped
-    one. Logging is reconfigured by ``run()`` onto stdout; read it with
+    one. Logging is reconfigured by ``run()`` onto stderr; read it with
     ``capsys``.
     """
     monkeypatch.setattr(sys, "argv", ["repo-map", str(repository), *arguments])
     monkeypatch.setattr(cli_module.settings, "openrouter_api_key", api_key)
-    return asyncio.run(RepoMapApp().run())
+    return RepoMapApp().run()
 
 
 def _record_requests(monkeypatch) -> list[str]:
@@ -299,7 +300,7 @@ class _Progress:
         self.steps += 1
 
     @staticmethod
-    def write(message: str) -> None:
+    def write(message: str, file: object) -> None:
         return None
 
 
@@ -338,6 +339,11 @@ def _cache_all(repository: Path, model: str = ANALYZING_MODEL) -> None:
         _cache_every_scanned_file(app, repository, model)
     finally:
         app.cache_conn.close()
+
+
+def _error_lines(output: str) -> list[str]:
+    """The error records in a run's stderr, which asyncio may add its own notes to."""
+    return [line for line in output.splitlines() if " - ERROR - " in line]
 
 
 def _console_exit_status() -> int:
@@ -399,6 +405,7 @@ def test_plan_upload_uses_hash_cache(tmp_path) -> None:
             "type": "file",
             "source_eligible": True,
             "hash": "current",
+            "critical_dependencies": "{}",
         },
         {
             "path": str(tmp_path / "changed.py"),
@@ -508,14 +515,17 @@ def test_confirm_disclaimer_cancels_on_closed_stdin(monkeypatch, capsys) -> None
     assert "Operation cancelled." in capsys.readouterr().out
 
 
-def test_confirm_disclaimer_cancels_on_keyboard_interrupt(monkeypatch, capsys) -> None:
+def test_confirm_disclaimer_lets_ctrl_c_end_the_run(monkeypatch, capsys) -> None:
+    """Ctrl-C is not an answer: it propagates for ``run_main()`` to report."""
+
     def raise_interrupt(_prompt: str) -> str:
         raise KeyboardInterrupt
 
     monkeypatch.setattr("builtins.input", raise_interrupt)
 
-    assert RepoMapApp()._confirm_disclaimer(RENDERED_PROMPT) is False
-    assert "Operation cancelled." in capsys.readouterr().out
+    with pytest.raises(KeyboardInterrupt):
+        RepoMapApp()._confirm_disclaimer(RENDERED_PROMPT)
+    assert capsys.readouterr().out == "\n"
 
 
 def test_yes_flag_bypasses_disclosure_prompt(monkeypatch, tmp_path, capsys) -> None:
@@ -531,7 +541,7 @@ def test_yes_flag_bypasses_disclosure_prompt(monkeypatch, tmp_path, capsys) -> N
     status = _run_app(monkeypatch, tmp_path, "-y")
 
     assert status == 1
-    assert CACHE_FILE_NAME in capsys.readouterr().out
+    assert CACHE_FILE_NAME in capsys.readouterr().err
 
 
 def test_environment_concurrency_of_zero_exits_without_traceback(tmp_path) -> None:
@@ -1141,23 +1151,23 @@ def test_update_cache_for_file_refuses_a_file_with_no_analysis_identity(
 
 
 def test_console_script_exits_130_on_ctrl_c(monkeypatch, capsys) -> None:
-    async def interrupted(self):
+    def interrupted(self):
         raise KeyboardInterrupt
 
     monkeypatch.setattr(RepoMapApp, "run", interrupted)
 
     assert _console_exit_status() == 130
-    assert "interrupted" in capsys.readouterr().out
+    assert "interrupted" in capsys.readouterr().err
 
 
 def test_console_script_exits_1_on_an_unexpected_error(monkeypatch, capsys) -> None:
-    async def crashed(self):
+    def crashed(self):
         raise RuntimeError("unforeseen")
 
     monkeypatch.setattr(RepoMapApp, "run", crashed)
 
     assert _console_exit_status() == 1
-    assert "unforeseen" in capsys.readouterr().out
+    assert "unforeseen" in capsys.readouterr().err
 
 
 def test_a_successful_run_writes_the_report_and_says_so(
@@ -1168,7 +1178,7 @@ def test_a_successful_run_writes_the_report_and_says_so(
 
     status = _run_app(monkeypatch, tmp_path, "-y", "--model", ANALYZING_MODEL)
 
-    output = capsys.readouterr().out
+    output = capsys.readouterr().err
     report = tmp_path / f"{tmp_path.name}_repo_map.md"
     assert status == 0
     assert "Description: A module." in report.read_text(encoding="utf-8")
@@ -1180,7 +1190,7 @@ def test_a_successful_run_writes_the_report_and_says_so(
 
 @pytest.mark.parametrize("status", [0, 1])
 def test_console_script_exits_with_the_status_run_reports(monkeypatch, status) -> None:
-    async def finished(self):
+    def finished(self):
         return status
 
     monkeypatch.setattr(RepoMapApp, "run", finished)
@@ -1423,7 +1433,7 @@ def test_yes_logs_the_summary_and_sends_what_the_prompt_run_sends(
     unattended_status = _run_app(
         monkeypatch, unattended, "-y", "--model", ANALYZING_MODEL
     )
-    output = capsys.readouterr().out
+    output = capsys.readouterr().err
 
     assert (prompted_status, unattended_status) == (0, 0)
     assert shown[0].startswith(f"{summary}\n")
@@ -1442,7 +1452,7 @@ def test_an_unwritable_report_path_logs_one_error_and_exits_1(
 
     status = _run_app(monkeypatch, tmp_path, "-y", "--model", ANALYZING_MODEL)
 
-    output = capsys.readouterr().out
+    output = capsys.readouterr().err
     errors = [line for line in output.splitlines() if " - ERROR - " in line]
     assert status == 1
     assert len(errors) == 1
@@ -1474,11 +1484,11 @@ def test_a_partial_run_writes_the_report_then_says_what_a_rerun_retries(
 
     status = _run_app(monkeypatch, tmp_path, "-y", "--model", ANALYZING_MODEL)
 
-    output = capsys.readouterr().out
+    output = capsys.readouterr().err
     assert status == 1
     assert _report(tmp_path).is_file()
     assert "has been saved" in output
-    assert output.splitlines()[-1].endswith(last_line)
+    assert _error_lines(output)[-1].endswith(last_line)
     assert {row[0] for row in _cache_rows(tmp_path)} == {"a.py", "b.py", "c.py"} - (
         failing
     )
@@ -1500,7 +1510,7 @@ def test_a_fatal_openrouter_error_ends_the_run_without_a_tree_or_report(
 
     status = _run_app(monkeypatch, tmp_path, "-y", "--model", ANALYZING_MODEL)
 
-    output = capsys.readouterr().out
+    output = capsys.readouterr().err
     assert status == 1
     assert output.count("User not found.") == 1
     assert "Updated Repository Map" not in output
@@ -1580,11 +1590,11 @@ def test_an_unexpected_exception_fails_only_its_file_and_the_run(
 
     status = _run_app(monkeypatch, tmp_path, "-y", "--model", ANALYZING_MODEL)
 
-    output = capsys.readouterr().out
+    output = capsys.readouterr().err
     assert status == 1
     assert _report(tmp_path).is_file()
     assert [row[0] for row in _cache_rows(tmp_path)] == ["a.py", "c.py"]
-    assert output.splitlines()[-1].endswith(
+    assert _error_lines(output)[-1].endswith(
         "1 file was not analyzed; rerun repo-map to retry it."
     )
 
@@ -1623,3 +1633,226 @@ def test_closed_stdin_at_the_prompt_cancels_and_exits_0(tmp_path) -> None:
     assert result.returncode == 0, result.stdout + result.stderr
     assert "Operation cancelled." in result.stdout
     assert sorted(path.name for path in repository.iterdir()) == ["mod.py"]
+
+
+def test_one_ctrl_c_at_the_prompt_ends_the_run_with_130(tmp_path) -> None:
+    """A single SIGINT is enough while the prompt blocks -- issue #39."""
+    repository = tmp_path / "repo"
+    _write(repository / "mod.py", 10)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    process = subprocess.Popen(
+        [*_console_script(), str(repository)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=str(scratch),
+        env={**os.environ, "OPENROUTER_API_KEY": PLACEHOLDER_API_KEY},
+        # A test run started as a shell background job ignores SIGINT, and a
+        # child would inherit that.
+        preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
+    )
+    assert process.stdout is not None and process.stderr is not None
+    try:
+        shown = b""
+        while not shown.endswith(b"Proceed? [y/N]: "):
+            byte = process.stdout.read(1)
+            assert byte, process.stderr.read()
+            shown += byte
+        process.send_signal(signal.SIGINT)
+        # Bounds a regression, which would wait on the open stdin forever.
+        status = process.wait(timeout=30)
+        errors = process.stderr.read().decode()
+    finally:
+        process.kill()
+        process.communicate()
+
+    assert status == 130
+    cancellations = [line for line in errors.splitlines() if " - WARNING - " in line]
+    assert len(cancellations) == 1
+    assert cancellations[0].endswith("Process interrupted by user. Exiting.")
+    assert sorted(path.name for path in repository.iterdir()) == ["mod.py"]
+
+
+def test_dry_run_keeps_log_records_off_the_listing(tmp_path) -> None:
+    """Redirecting stdout captures the summary and the rows alone -- issue #40."""
+    repository = tmp_path / "repo"
+    _write(repository / "a.py", 6)
+    dashes = "-" * 5
+    (repository / "k.py").write_text(
+        f"{dashes}BEGIN RSA PRIVATE KEY{dashes}\n", encoding="utf-8"
+    )
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+
+    result = _run_cli([str(repository), "--dry-run"], cwd=scratch)
+
+    assert result.returncode == 0, result.stderr
+    summary, *rows = result.stdout.splitlines()
+    assert summary.startswith("repo-map will send the full text of 1 file ")
+    assert rows == ["6\ta.py"]
+    assert "k.py: its source contains a private key header" in result.stderr
+
+
+def test_a_real_run_writes_nothing_to_stdout(tmp_path, monkeypatch, capsys) -> None:
+    _write(tmp_path / "mod.py", 10)
+    _record_requests(monkeypatch)
+
+    status = _run_app(monkeypatch, tmp_path, "-y", "--model", ANALYZING_MODEL)
+
+    captured = capsys.readouterr()
+    assert status == 0
+    assert captured.out == ""
+    assert "Processed: mod.py" in captured.err
+
+
+def test_a_crafted_name_cannot_add_a_row_to_the_dry_run_listing(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    _write(tmp_path / "a\n999\tfake.py", 10)
+    _write(tmp_path / "b\x1b[1A\x1b[2K.py", 20)
+
+    status = _run_app(monkeypatch, tmp_path, "--dry-run", api_key=None)
+
+    assert status == 0
+    assert capsys.readouterr().out.splitlines()[1:] == [
+        "10\ta\\n999\\tfake.py",
+        "20\tb\\x1b[1A\\x1b[2K.py",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("shipped", "status"),
+    [
+        pytest.param("repo_repo_map.md", 1, id="report"),
+        pytest.param(".repo_map_structure.json", 0, id="structure"),
+        pytest.param(CACHE_FILE_NAME, 1, id="cache"),
+    ],
+)
+def test_a_link_shipped_as_an_output_file_never_reaches_its_target(
+    tmp_path, monkeypatch, capsys, shipped: str, status: int
+) -> None:
+    repository = tmp_path / "repo"
+    _write(repository / "mod.py", 10)
+    outside = tmp_path / "outside.txt"
+    outside.write_text("precious", encoding="utf-8")
+    (repository / shipped).symlink_to(outside)
+    requests = _record_requests(monkeypatch)
+
+    result = _run_app(monkeypatch, repository, "-y", "--model", ANALYZING_MODEL)
+
+    assert result == status
+    assert outside.read_text(encoding="utf-8") == "precious"
+    assert "symbolic link" in capsys.readouterr().err
+    if shipped == CACHE_FILE_NAME:
+        assert requests == []
+
+
+def test_a_reply_the_cache_cannot_store_fails_only_its_file(
+    tmp_path, monkeypatch
+) -> None:
+    for name in ("a.py", "b.py"):
+        _write(tmp_path / name, 10)
+    _stub_response_format(monkeypatch)
+
+    async def analysis(messages, model, session_id, response_format):
+        payload = dict(WELL_FORMED_ANALYSIS)
+        if "Target file: `a.py`" in messages[1]["content"]:
+            payload["description"] = "Half a pair: \ud83d"
+        return {"choices": [{"message": {"content": json.dumps(payload)}}]}
+
+    monkeypatch.setattr(llm_module, "rate_limited_api_call", analysis)
+
+    status = _run_app(monkeypatch, tmp_path, "-y", "--model", ANALYZING_MODEL)
+
+    assert status == 1
+    assert [row[0] for row in _cache_rows(tmp_path)] == ["b.py"]
+    assert _report(tmp_path).is_file()
+
+
+def test_a_model_name_cannot_rewrite_the_line_the_user_agrees_to(
+    tmp_path, monkeypatch
+) -> None:
+    """The model can come from a ``.env`` the repository ships."""
+    _write(tmp_path / "mod.py", 1024)
+    shown = _answers(monkeypatch, "n")
+
+    _run_app(monkeypatch, tmp_path, "--model", "m\x1b[1A\x1b[2K\nwill send 0 files")
+
+    summary = shown[0].splitlines()[0]
+    assert summary.startswith("repo-map will send the full text of 1 file (1.0 KiB) ")
+    assert "(m\\x1b[1A\\x1b[2K\\nwill send 0 files)" in summary
+
+
+def test_dry_run_escapes_what_the_output_encoding_lacks(tmp_path) -> None:
+    repository = tmp_path / "repo"
+    _write(repository / "日本.py", 6)
+
+    result = _run_cli(
+        [str(repository), "--dry-run"],
+        cwd=tmp_path,
+        env={"PYTHONIOENCODING": "cp1252"},
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[1:] == ["6\t\\u65e5\\u672c.py"]
+
+
+def test_a_crafted_name_stays_on_its_progress_line(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    _write(tmp_path / "a\nProcessed: b.py", 10)
+    _record_requests(monkeypatch)
+
+    _run_app(monkeypatch, tmp_path, "-y", "--model", ANALYZING_MODEL)
+
+    assert "Processed: a\\nProcessed: b.py" in capsys.readouterr().err
+
+
+def test_a_current_row_that_cannot_be_read_is_analyzed_again(
+    tmp_path, monkeypatch
+) -> None:
+    for name in ("a.py", "b.py"):
+        _write(tmp_path / name, 10)
+    _cache_all(tmp_path)
+    connection = sqlite3.connect(tmp_path / CACHE_FILE_NAME)
+    connection.execute(
+        "UPDATE cache SET critical_dependencies = '[1]' WHERE path = 'a.py'"
+    )
+    connection.commit()
+    connection.close()
+    requests = _record_requests(monkeypatch)
+
+    status = _run_app(monkeypatch, tmp_path, "-y", "--model", ANALYZING_MODEL)
+
+    assert status == 0
+    assert requests == ["response_format", "a.py"]
+    assert _pending_names_after_run(tmp_path) == set()
+
+
+def _pending_names_after_run(repository: Path) -> set[str]:
+    app = RepoMapApp()
+    app.cache_conn = load_cache(str(repository))
+    try:
+        return _pending_names(app, repository)
+    finally:
+        app.cache_conn.close()
+
+
+def test_a_cache_that_fails_mid_run_is_reported_without_a_traceback(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    _write(tmp_path / "mod.py", 10)
+    connection = sqlite3.connect(tmp_path / CACHE_FILE_NAME)
+    connection.execute(
+        "CREATE TABLE cache (path TEXT PRIMARY KEY, hash TEXT, description TEXT CHECK (0))"
+    )
+    connection.close()
+    _record_requests(monkeypatch)
+
+    status = _run_app(monkeypatch, tmp_path, "-y", "--model", ANALYZING_MODEL)
+
+    errors = capsys.readouterr().err
+    assert status == 1
+    assert "Traceback" not in errors
+    assert "clean rebuild" in errors
