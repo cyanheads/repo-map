@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.16.0](changelog/0.16.x/0.16.0.md) — 2026-12-21 · 🛡️ Security
+
+A hostile repository can no longer write through repo-map's output files, slip ignored files or base64-encoded keys into an upload, or stall a scan; the default model is now Claude Sonnet 5.6
+
 ## [0.15.0](changelog/0.15.x/0.15.0.md) — 2026-11-13 · 🛡️ Security
 
 Scanner no longer uploads private keys or credential files, the consent prompt states file count and size, and a run exits 1 when it leaves files unanalyzed
