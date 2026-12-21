@@ -19,11 +19,11 @@ classifiers = [
 ]
 dependencies = [
     "aiohttp>=3.14.5",
-    "certifi>=2026.10.23",
+    "certifi>=2026.11.20",
     "pathspec>=1.1.1",
-    "pydantic>=2.14.3",
-    "pydantic-settings>=2.16.2",
-    "tqdm>=4.70.1",
+    "pydantic>=2.14.4",
+    "pydantic-settings>=2.16.4",
+    "tqdm>=4.70.2",
 ]
 
 [project.urls]
@@ -39,7 +39,7 @@ repo-map = "repo_map.main:run_main"
 dev = [
     "pyright>=1.1.414",
     "pytest>=9.2.0",
-    "ruff>=0.17.4",
+    "ruff>=0.17.8",
 ]
 
 [build-system]
