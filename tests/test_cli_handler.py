@@ -201,7 +201,7 @@ def _stub_successful_analysis(monkeypatch) -> list[str]:
         requested.append(model)
         return {"choices": [{"message": {"content": json.dumps(WELL_FORMED_ANALYSIS)}}]}
 
-    monkeypatch.setattr(llm_module, "rate_limited_api_call", analysis)
+    monkeypatch.setattr(llm_module, "request_completion", analysis)
     return requested
 
 
@@ -253,7 +253,7 @@ def _record_requests(monkeypatch) -> list[str]:
         raise AssertionError("a test run reached the network")
 
     monkeypatch.setattr(cli_module, "resolve_response_format", response_format)
-    monkeypatch.setattr(llm_module, "rate_limited_api_call", analysis)
+    monkeypatch.setattr(llm_module, "request_completion", analysis)
     monkeypatch.setattr(aiohttp.ClientSession, "_request", refuse)
     return requests
 
@@ -820,7 +820,7 @@ def test_malformed_response_shapes_leave_the_rest_of_the_pass_intact(
             await asyncio.sleep(0.05)
         return {"choices": [{"message": {"content": json.dumps(WELL_FORMED_ANALYSIS)}}]}
 
-    monkeypatch.setattr(llm_module, "rate_limited_api_call", shaped_response)
+    monkeypatch.setattr(llm_module, "request_completion", shaped_response)
     _stub_response_format(monkeypatch)
 
     status = _run_against(monkeypatch, tmp_path, ANALYZING_MODEL)
@@ -1094,7 +1094,7 @@ def test_a_failed_reanalysis_writes_no_row_and_leaves_the_stale_one_in_place(
     async def failed_analysis(messages, model, session_id, response_format):
         return {"error": {"code": 422, "message": "failed"}}
 
-    monkeypatch.setattr(llm_module, "rate_limited_api_call", failed_analysis)
+    monkeypatch.setattr(llm_module, "request_completion", failed_analysis)
     _stub_response_format(monkeypatch)
 
     status = _run_against(monkeypatch, tmp_path, "vendor/model-b")
@@ -1480,7 +1480,7 @@ def test_a_partial_run_writes_the_report_then_says_what_a_rerun_retries(
         content = "not json" if target.group(1) in failing else WELL_FORMED_ANALYSIS
         return {"choices": [{"message": {"content": json.dumps(content)}}]}
 
-    monkeypatch.setattr(llm_module, "rate_limited_api_call", analysis)
+    monkeypatch.setattr(llm_module, "request_completion", analysis)
 
     status = _run_app(monkeypatch, tmp_path, "-y", "--model", ANALYZING_MODEL)
 
@@ -1761,7 +1761,7 @@ def test_a_reply_the_cache_cannot_store_fails_only_its_file(
             payload["description"] = "Half a pair: \ud83d"
         return {"choices": [{"message": {"content": json.dumps(payload)}}]}
 
-    monkeypatch.setattr(llm_module, "rate_limited_api_call", analysis)
+    monkeypatch.setattr(llm_module, "request_completion", analysis)
 
     status = _run_app(monkeypatch, tmp_path, "-y", "--model", ANALYZING_MODEL)
 

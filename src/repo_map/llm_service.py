@@ -3,6 +3,7 @@
 import asyncio
 import functools
 import hashlib
+import itertools
 import json
 import logging
 import math
@@ -363,26 +364,32 @@ async def get_llm_descriptions(
     failures are retried with backoff, one that concerns only this request
     fails the file, and one every request would hit raises
     `FatalOpenRouterError`, unlogged, for the caller to end the run on.
+
+    The source is read and the request built only once a concurrency slot is
+    free, not when the task starts. The caller starts every file's task at
+    once, so building ahead would hold every request in memory, block the event
+    loop until the last was built, and leave the related-file notes without any
+    analysis this run completes. A backoff gives its slot up.
     """
-    snapshot = load_source_snapshot(
-        file["path"], file.get("language"), file.get("hash")
-    )
-    if snapshot is None:
-        logger.warning(
-            "Skipping analysis for %s: source is ineligible or changed since scanning.",
-            file["path"],
-        )
-        return AnalysisOutcome.FAILURE
-
-    messages = _build_messages(structure, file, snapshot.source)
-    session_id = _session_id(messages)
-
+    messages: list[dict[str, Any]] | None = None
     for attempt in range(max_retries):
         retry_after: object = None
         try:
-            response = await rate_limited_api_call(
-                messages, model, session_id, response_format
-            )
+            async with rate_limiter:
+                if messages is None:
+                    snapshot = load_source_snapshot(
+                        file["path"], file.get("language"), file.get("hash")
+                    )
+                    if snapshot is None:
+                        logger.warning(
+                            "Skipping analysis for %s: source is ineligible or changed since scanning.",
+                            file["path"],
+                        )
+                        return AnalysisOutcome.FAILURE
+                    messages = _build_messages(structure, file, snapshot.source)
+                response = await request_completion(
+                    messages, model, _session_id(messages), response_format
+                )
         except (aiohttp.ClientError, TimeoutError) as exc:
             # aiohttp raises a bare TimeoutError when the session's total
             # timeout expires; the caller's own cancellation is CancelledError.
@@ -682,10 +689,9 @@ def _nearest(paths: list[str], directory: str) -> list[str]:
     """Keep the paths that share the most leading directories with ``directory``."""
 
     def shared(path: str) -> int:
-        return len(
-            os.path.commonprefix(
-                [posixpath.dirname(path).split("/"), directory.split("/")]
-            )
+        pairs = zip(posixpath.dirname(path).split("/"), directory.split("/"))
+        return sum(
+            1 for _ in itertools.takewhile(lambda pair: pair[0] == pair[1], pairs)
         )
 
     closest = max(map(shared, paths))
@@ -914,7 +920,7 @@ def _ssl_context() -> ssl.SSLContext:
     return ssl.create_default_context(cafile=certifi.where())
 
 
-async def rate_limited_api_call(
+async def request_completion(
     messages: list[dict[str, Any]],
     model: str,
     session_id: str,
@@ -931,28 +937,27 @@ async def rate_limited_api_call(
     defaults: current Claude models ignore or reject a non-default
     ``temperature``, and Gemini 3 degrades below its default of 1.0.
     """
-    async with rate_limiter:
-        headers = {
-            "Authorization": f"Bearer {settings.openrouter_api_key}",
-            "HTTP-Referer": HTTP_REFERER,
-            "X-OpenRouter-Title": APP_NAME,
-        }
-        data = {
-            "model": model,
-            "messages": messages,
-            "response_format": response_format,
-            "session_id": session_id,
-        }
-        async with aiohttp.ClientSession() as session:
-            async with session.post(
-                OPENROUTER_API_URL,
-                headers=headers,
-                json=data,
-                ssl=_ssl_context(),
-            ) as response:
-                if response.status == 200:
-                    return await response.json()
-                return {"error": await _status_error(response)}
+    headers = {
+        "Authorization": f"Bearer {settings.openrouter_api_key}",
+        "HTTP-Referer": HTTP_REFERER,
+        "X-OpenRouter-Title": APP_NAME,
+    }
+    data = {
+        "model": model,
+        "messages": messages,
+        "response_format": response_format,
+        "session_id": session_id,
+    }
+    async with aiohttp.ClientSession() as session:
+        async with session.post(
+            OPENROUTER_API_URL,
+            headers=headers,
+            json=data,
+            ssl=_ssl_context(),
+        ) as response:
+            if response.status == 200:
+                return await response.json()
+            return {"error": await _status_error(response)}
 
 
 async def _status_error(response: aiohttp.ClientResponse) -> dict[str, Any]:

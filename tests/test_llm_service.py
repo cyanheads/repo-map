@@ -468,7 +468,7 @@ def test_every_file_in_a_run_shares_one_cacheable_system_prefix(
         requests.append((messages, session_id))
         return {"choices": [{"message": {"content": json.dumps(_valid_payload())}}]}
 
-    monkeypatch.setattr(llm_module, "rate_limited_api_call", recording_call)
+    monkeypatch.setattr(llm_module, "request_completion", recording_call)
 
     for target in (first, second):
         outcome = asyncio.run(
@@ -688,7 +688,7 @@ def test_request_sends_no_sampling_parameters_and_carries_the_session(
     messages = [{"role": "user", "content": "Document this."}]
 
     asyncio.run(
-        llm_module.rate_limited_api_call(
+        llm_module.request_completion(
             messages, "vendor/model-a", "repo-map-abc", JSON_OBJECT
         )
     )
@@ -1024,6 +1024,41 @@ def test_http_429_retries_are_bounded_and_release_semaphore(
     asyncio.run(exercise_retry_contract())
 
 
+def test_a_request_is_built_only_once_a_slot_is_free(tmp_path, monkeypatch) -> None:
+    """So the notes in a later request can carry an analysis this run completed."""
+    monkeypatch.setattr(llm_module, "rate_limiter", APIRateLimiter(1))
+    first = _analysis_target(tmp_path)
+    (tmp_path / "other.py").write_text("OTHER = 2\n", encoding="utf-8")
+    other = load_source_snapshot(str(tmp_path / "other.py"), "Python")
+    assert other is not None
+    second = {
+        **first,
+        "path": str(tmp_path / "other.py"),
+        "name": "other.py",
+        "hash": other.sha256,
+    }
+    server = _FakeOpenRouter(
+        monkeypatch,
+        posts=[
+            _Reply(200, _completion(_valid_payload(description="Holds VALUE."))),
+            _Reply(200, _completion()),
+        ],
+    )
+
+    async def analyze_both() -> list[AnalysisOutcome]:
+        return await asyncio.gather(
+            *(
+                get_llm_descriptions([first, second], target, "m", JSON_OBJECT)
+                for target in (first, second)
+            )
+        )
+
+    assert asyncio.run(analyze_both()) == [AnalysisOutcome.SUCCESS] * 2
+    prompts = [body["messages"][1]["content"] for body in server.posted]
+    note = "- module.py (same directory): Holds VALUE."
+    assert [note in prompt for prompt in prompts] == [False, True]
+
+
 @pytest.mark.parametrize(
     ("header", "expected_delay"),
     [
@@ -1064,7 +1099,7 @@ def test_transport_errors_back_off_only_between_attempts(
         attempts += 1
         raise llm_module.aiohttp.ClientConnectionError("connection reset")
 
-    monkeypatch.setattr(llm_module, "rate_limited_api_call", failing_call)
+    monkeypatch.setattr(llm_module, "request_completion", failing_call)
 
     outcome = asyncio.run(
         get_llm_descriptions(
@@ -1405,7 +1440,7 @@ def test_get_llm_descriptions_rejects_stale_snapshot_without_request(
     async def unexpected_request(*args, **kwargs):
         raise AssertionError("stale source must not reach OpenRouter")
 
-    monkeypatch.setattr(llm_module, "rate_limited_api_call", unexpected_request)
+    monkeypatch.setattr(llm_module, "request_completion", unexpected_request)
 
     outcome = asyncio.run(
         get_llm_descriptions([file_data], file_data, "test-model", JSON_OBJECT)
@@ -1437,7 +1472,7 @@ def test_a_private_key_never_reaches_openrouter_even_with_a_matching_hash(
     async def unexpected_request(*args, **kwargs):
         raise AssertionError("a private key must not reach OpenRouter")
 
-    monkeypatch.setattr(llm_module, "rate_limited_api_call", unexpected_request)
+    monkeypatch.setattr(llm_module, "request_completion", unexpected_request)
 
     outcome = asyncio.run(
         get_llm_descriptions([file_data], file_data, "test-model", JSON_OBJECT)
@@ -1477,7 +1512,7 @@ def test_get_llm_descriptions_returns_failure_for_invalid_results(
     async def fake_call(*args, **kwargs):
         return response
 
-    monkeypatch.setattr(llm_module, "rate_limited_api_call", fake_call)
+    monkeypatch.setattr(llm_module, "request_completion", fake_call)
 
     outcome = asyncio.run(
         get_llm_descriptions([file_data], file_data, "test-model", JSON_OBJECT)
@@ -1515,7 +1550,7 @@ def test_get_llm_descriptions_returns_failure_for_unfamiliar_payload_shape(
     async def fake_call(*args, **kwargs):
         return response
 
-    monkeypatch.setattr(llm_module, "rate_limited_api_call", fake_call)
+    monkeypatch.setattr(llm_module, "request_completion", fake_call)
 
     outcome = asyncio.run(
         get_llm_descriptions([file_data], file_data, "test-model", JSON_OBJECT)
@@ -1534,7 +1569,7 @@ def test_a_validated_analysis_is_stamped_with_its_model_and_contract_revision(
     async def fake_call(*args, **kwargs):
         return {"choices": [{"message": {"content": json.dumps(_valid_payload())}}]}
 
-    monkeypatch.setattr(llm_module, "rate_limited_api_call", fake_call)
+    monkeypatch.setattr(llm_module, "request_completion", fake_call)
 
     outcome = asyncio.run(
         get_llm_descriptions([file_data], file_data, "vendor/model-a", JSON_OBJECT)
@@ -1575,7 +1610,7 @@ def test_a_failed_analysis_is_never_stamped(
     async def fake_call(*args, **kwargs):
         return response
 
-    monkeypatch.setattr(llm_module, "rate_limited_api_call", fake_call)
+    monkeypatch.setattr(llm_module, "request_completion", fake_call)
 
     outcome = asyncio.run(
         get_llm_descriptions([file_data], file_data, "vendor/model-a", JSON_OBJECT)
@@ -1596,7 +1631,7 @@ def test_a_source_that_changed_after_scanning_is_never_stamped(
     async def unexpected_request(*args, **kwargs):
         raise AssertionError("stale source must not reach OpenRouter")
 
-    monkeypatch.setattr(llm_module, "rate_limited_api_call", unexpected_request)
+    monkeypatch.setattr(llm_module, "request_completion", unexpected_request)
 
     outcome = asyncio.run(
         get_llm_descriptions([file_data], file_data, "vendor/model-a", JSON_OBJECT)
@@ -1621,7 +1656,7 @@ def test_get_llm_descriptions_accepts_a_null_error_alongside_choices(
             ],
         }
 
-    monkeypatch.setattr(llm_module, "rate_limited_api_call", fake_call)
+    monkeypatch.setattr(llm_module, "request_completion", fake_call)
 
     outcome = asyncio.run(
         get_llm_descriptions([file_data], file_data, "test-model", JSON_OBJECT)

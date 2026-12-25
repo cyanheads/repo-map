@@ -83,7 +83,7 @@ def _capture_request(monkeypatch, settings: Settings) -> dict[str, Any]:
     monkeypatch.setattr(llm_module, "settings", settings)
 
     asyncio.run(
-        llm_module.rate_limited_api_call(
+        llm_module.request_completion(
             [], "test-model", "test-session", {"type": "json_object"}
         )
     )

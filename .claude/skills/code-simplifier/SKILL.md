@@ -70,8 +70,8 @@ These are repo-map's contracts. Changing one is a feature or a fix with its own 
 - **Settings**: `OPENROUTER_API_KEY`, `OPENROUTER_MODEL_NAME`, `API_SEMAPHORE_LIMIT`, and `.env` loading.
 - **Output**: the `<dir>_repo_map.md` report format and `.repo_map_structure.json`.
 - **Cache**: the `.repo-map-cache.db` schema and the reuse rule (hash, model, `ANALYSIS_CONTRACT_VERSION`).
-- **Analysis contract**: `SYSTEM_PROMPT`, the message content `_build_messages()` assembles, the request payload in `rate_limited_api_call()`, and the fields `_first_invalid_field()` validates. Any edit here changes what cached analyses mean and requires bumping `ANALYSIS_CONTRACT_VERSION`.
-- **Deliberate hardening**: transport constants kept off `Settings` in `config.py`, digest-tagged source markers, `printable()` escaping, `require_regular_file()` and cache-schema checks, and possessive quantifiers in `code_parser.py` all look removable and are not. Read the comment before touching them.
+- **Analysis contract**: `SYSTEM_PROMPT`, the message content `_build_messages()` assembles, the request payload in `request_completion()`, and the fields `_first_invalid_field()` validates. Any edit here changes what cached analyses mean and requires bumping `ANALYSIS_CONTRACT_VERSION`.
+- **Deliberate hardening**: transport constants kept off `Settings` in `config.py`, digest-tagged source markers, `printable()` escaping, `require_regular_file()` and cache-schema checks, possessive quantifiers in `code_parser.py`, and atomic groups in `ignore_rules.py` all look removable and are not. Read the comment before touching them.
 
 ## Python 3.12 transformations
 
