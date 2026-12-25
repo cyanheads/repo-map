@@ -231,6 +231,28 @@ def test_summarize_repo_reuses_matching_cache_entry(tmp_path) -> None:
     assert cached_file["architectural_role"] == "Utility"
 
 
+def test_a_cached_file_is_outlined_from_its_source(tmp_path) -> None:
+    """The seeded row lists no functions or imports, as an older parser might."""
+    source = tmp_path / "sample.py"
+    source.write_text(
+        "import os\nLIMIT = 1\nclass Job:\n    pass\ndef run():\n    pass\n",
+        encoding="utf-8",
+    )
+    connection = load_cache(str(tmp_path))
+    sha256 = hashlib.sha256(source.read_bytes()).hexdigest()
+    _seed_cache_row(connection, "sample.py", sha256, "Cached description")
+
+    summary = summarize_repo(str(tmp_path), connection)
+    connection.close()
+
+    file_data = next(item for item in summary if item["name"] == "sample.py")
+    assert file_data["description"] == "Cached description"
+    assert file_data["imports"] == ["os"]
+    assert file_data["functions"] == ["run"]
+    assert file_data["classes"] == {"Job": []}
+    assert file_data["constants"] == ["LIMIT"]
+
+
 def test_summarize_repo_hydrates_a_row_that_predates_the_identity_columns(
     tmp_path,
 ) -> None:
@@ -905,6 +927,74 @@ def test_summarize_repo_recognizes_rust_c_toml_make_and_es_module_files(
     } == dict.fromkeys(unrecognized, (None, False))
 
 
+@pytest.mark.parametrize(
+    ("name", "language"),
+    [
+        ("engine.cc", "C++"),
+        ("engine.hxx", "C++"),
+        ("stubs.pyi", "Python"),
+        ("App.vue", "Vue"),
+        ("Card.svelte", "Svelte"),
+        ("index.astro", "Astro"),
+        ("main.dart", "Dart"),
+        ("router.ex", "Elixir"),
+        ("mix.exs", "Elixir"),
+        ("Main.hs", "Haskell"),
+        ("main.zig", "Zig"),
+        ("build.gradle.kts", "Kotlin"),
+        ("build.gradle", "Groovy"),
+        ("setup.ps1", "PowerShell"),
+        ("install.bash", "Shell"),
+        ("api.proto", "Protocol Buffers"),
+        ("schema.graphql", "GraphQL"),
+        ("guide.mdx", "Markdown"),
+        ("index.rst", "reStructuredText"),
+    ],
+)
+def test_summarize_repo_makes_a_source_format_eligible(
+    tmp_path, name, language
+) -> None:
+    _write_tree(tmp_path, {name: "x\n"})
+
+    entry = _scan_files(tmp_path)[name]
+
+    assert (entry["language"], entry["source_eligible"]) == (language, True)
+
+
+def test_summarize_repo_excludes_elixir_secret_configuration(tmp_path) -> None:
+    _write_tree(
+        tmp_path,
+        {"config/prod.secret.exs": "x\n", "config/prod.exs": "x\n"},
+    )
+
+    assert sorted(_scan_files(tmp_path)) == ["config/prod.exs"]
+
+
+def test_a_default_file_exclusion_covers_every_letter_case(tmp_path) -> None:
+    """A directory name counts as written: `Build/` can hold source."""
+    excluded = ["PROD.ENV", ".Env", "App.CONF", "Secrets.toml", "x/Prod.Secret.exs"]
+    _write_tree(tmp_path, dict.fromkeys([*excluded, "Build/run.py"], "x\n"))
+
+    assert sorted(_scan_files(tmp_path)) == ["Build/run.py"]
+
+
+def test_a_nested_negated_directory_keeps_ignored_files_out(tmp_path) -> None:
+    _write_tree(
+        tmp_path,
+        {
+            "a/.gitignore": "*.sql\n",
+            "a/b/.gitignore": "!c/\n",
+            "a/b/c/dump.sql": "select 1;\n",
+            "a/b/c/readme.md": "x\n",
+        },
+    )
+
+    files = _scan_files(tmp_path)
+
+    assert "a/b/c/dump.sql" not in files
+    assert files["a/b/c/readme.md"]["source_eligible"] is True
+
+
 def test_summarize_repo_extracts_imports_from_es_module_files(tmp_path) -> None:
     _write_tree(
         tmp_path,
@@ -1096,7 +1186,7 @@ def test_a_git_file_is_a_work_tree_without_info_exclude(tmp_path, caplog) -> Non
         },
     )
 
-    with caplog.at_level(logging.WARNING, logger="repo_map.file_scanner"):
+    with caplog.at_level(logging.WARNING, logger="repo_map.ignore_rules"):
         files = _scan_files(tmp_path)
 
     assert "config/local.json" not in files
@@ -1135,7 +1225,7 @@ def test_a_target_its_work_tree_ignores_maps_nothing_and_says_why(
         {".gitignore": "vendor/\n", "vendor/lib/a.py": "x = 1\n", "src/b.py": "y\n"},
     )
 
-    with caplog.at_level(logging.WARNING, logger="repo_map.file_scanner"):
+    with caplog.at_level(logging.WARNING, logger="repo_map.ignore_rules"):
         ignored = _scan_files(outer / "vendor" / "lib")
         kept = _scan_files(outer / "src")
 
@@ -1322,11 +1412,11 @@ def test_a_bad_rules_file_line_is_dropped_with_a_warning(
     rules_path = tmp_path / rules_file
     directory = rules_path.parent
     rules_path.parent.mkdir(parents=True, exist_ok=True)
-    rules_path.write_bytes(b"\xff\xfe-not-utf8\n[z-a]\nsecret.json\n")
+    rules_path.write_bytes(b"\xff\xfe-not-utf8\n[never-closed\nsecret.json\n")
     _write_tree(directory, {"secret.json": "{}\n", "kept.json": "{}\n"})
     prefix = "" if directory == tmp_path else "config/"
 
-    with caplog.at_level(logging.WARNING, logger="repo_map.file_scanner"):
+    with caplog.at_level(logging.WARNING, logger="repo_map.ignore_rules"):
         files = _scan_files(tmp_path)
 
     assert f"{prefix}secret.json" not in files
@@ -1359,7 +1449,7 @@ def test_a_rules_file_that_is_not_a_regular_file_is_skipped_with_a_warning(
     os.mkfifo(tmp_path / "config" / ".gitignore")
     _write_tree(tmp_path, {"config/app.json": "{}\n"})
 
-    with caplog.at_level(logging.WARNING, logger="repo_map.file_scanner"):
+    with caplog.at_level(logging.WARNING, logger="repo_map.ignore_rules"):
         files = _scan_files(tmp_path)
 
     assert files["config/app.json"]["source_eligible"] is True
@@ -1382,7 +1472,7 @@ def test_a_root_gitignore_that_is_a_directory_is_skipped_with_a_warning(
         {".gitignore/inner.json": "{}\n", "app.conf": "x\n", "app.json": "{}\n"},
     )
 
-    with caplog.at_level(logging.WARNING, logger="repo_map.file_scanner"):
+    with caplog.at_level(logging.WARNING, logger="repo_map.ignore_rules"):
         files = _scan_files(tmp_path)
 
     assert sorted(files) == [".gitignore/inner.json", "app.json"]
@@ -1398,7 +1488,7 @@ def test_an_unreadable_root_gitignore_is_skipped_with_a_warning(
     _write_tree(tmp_path, {"app.conf": "x\n", "app.json": "{}\n"})
 
     try:
-        with caplog.at_level(logging.WARNING, logger="repo_map.file_scanner"):
+        with caplog.at_level(logging.WARNING, logger="repo_map.ignore_rules"):
             files = _scan_files(tmp_path)
     finally:
         rules.chmod(0o644)
@@ -1466,10 +1556,8 @@ def test_a_tree_deeper_than_the_recursion_limit_is_scanned(tmp_path) -> None:
 @pytest.mark.parametrize(
     ("column", "value"),
     [
-        ("imports", "{"),
-        ("imports", '["os", 7]'),
-        ("imports", '{"os": 1}'),
-        ("functions", "[" * 200_000),
+        ("critical_dependencies", "{"),
+        ("critical_dependencies", "[" * 200_000),
         ("critical_dependencies", "[1]"),
         ("critical_dependencies", '{"os": ["nested"]}'),
         ("description", b"\x00\x01"),
@@ -1479,7 +1567,7 @@ def test_a_cached_row_repo_map_could_not_have_written_reads_as_a_miss(
     tmp_path, column: str, value: str | bytes
 ) -> None:
     source = tmp_path / "sample.py"
-    source.write_text('"""From the source."""\nimport os\n', encoding="utf-8")
+    source.write_text('"""From the source."""\n', encoding="utf-8")
     connection = load_cache(str(tmp_path))
     sha256 = hashlib.sha256(source.read_bytes()).hexdigest()
     _seed_cache_row(connection, "sample.py", sha256, "From the cache")
@@ -1493,5 +1581,4 @@ def test_a_cached_row_repo_map_could_not_have_written_reads_as_a_miss(
     connection.close()
 
     assert file_data["description"] == "From the source."
-    assert file_data["imports"] == ["os"]
     assert "critical_dependencies" not in file_data

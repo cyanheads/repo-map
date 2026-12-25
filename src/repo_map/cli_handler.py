@@ -45,7 +45,7 @@ logger = logging.getLogger(__name__)
 # true elsewhere and change with that code: what each request carries is
 # `llm_service._build_messages()` (the repository layout, notes on related
 # files, and the target file's complete source), and which ignore files apply
-# is `file_scanner._IgnoreRules` (the defaults, every `.gitignore` from the
+# is `ignore_rules.IgnoreRules` (the defaults, every `.gitignore` from the
 # work-tree top down, `.git/info/exclude`, never the global excludes file).
 # README.md's "What gets sent" section says the same; keep all three in step.
 DISCLOSURE_PROMPT = (
@@ -380,6 +380,9 @@ class RepoMapApp:
         validated analysis reaches here, and `get_llm_descriptions()` stamps
         both onto the file before reporting that success. A default would write
         an identity no run produced and pin the row against reanalysis.
+
+        `imports` and `functions` are kept for an older release that shares the
+        cache. The scanner now reads both from the source every time.
         """
         assert self.cache_conn is not None
         cursor = self.cache_conn.cursor()

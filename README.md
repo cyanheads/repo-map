@@ -87,7 +87,7 @@ Each request carries the repository's file and directory names, short descriptio
 
 A file's source is sent only if it is a regular file (symlinks are never followed) in a supported text format, at most 64 KiB, valid UTF-8, free of NUL bytes, and free of a PEM private-key header, whether plain or base64-encoded as in a Kubernetes Secret or kubeconfig. Binary and media formats are never sent. The private-key check reads the content, so no ignore rule can bring such a file back.
 
-repo-map skips these paths by default, then applies the target's Git ignore rules: its root `.gitignore`, the `.gitignore` in every directory it walks, and `.git/info/exclude`. When the target sits inside a larger Git work tree, the `.gitignore` files from that work tree's top down to the target apply as well. Your global excludes file (`core.excludesFile`) is not read, so the result depends on the repository alone. An excluded directory is not traversed, so nothing inside it is read or sent.
+repo-map skips these paths by default, then applies the target's Git ignore rules: its root `.gitignore`, the `.gitignore` in every directory it walks, and `.git/info/exclude` (unless `.git` is a file, as in a linked worktree or a submodule). When the target sits inside a larger Git work tree, the `.gitignore` files from that work tree's top down to the target apply as well. Your global excludes file (`core.excludesFile`) is not read, so the result depends on the repository alone. Where the file system ignores letter case, as macOS and Windows do by default, so do these rules, as in Git. An excluded directory is not traversed, so nothing inside it is read or sent.
 
 | Group | Patterns |
 |:---|:---|
@@ -95,11 +95,11 @@ repo-map skips these paths by default, then applies the target's Git ignore rule
 | Caches and bytecode | `__pycache__/`, `*.pyc`, `*.pyo`, `*.pyd`, `.pytest_cache/`, `.mypy_cache/` |
 | Environments and dependencies | `.venv/`, `venv/`, `env/`, `node_modules/` |
 | Build output | `build/`, `dist/`, `*.egg-info/` |
-| Credential-bearing config | `*.env`, `*.envrc`, `*.tfvars`, `*.tfvars.json`, `*.tfstate`, `*.tfstate.*`, `*.ini`, `*.conf`, `*.cfg`, `*secrets.toml`, `credentials.toml` |
+| Credential-bearing config | `*.env`, `*.envrc`, `*.tfvars`, `*.tfvars.json`, `*.tfstate`, `*.tfstate.*`, `*.ini`, `*.conf`, `*.cfg`, `*secrets.toml`, `credentials.toml`, `*.secret.exs` |
 | Databases and logs | `*.db`, `*.sqlite3`, `*.log` |
 | Local noise and repo-map output | `.DS_Store`, `.repo-map-cache.db`, `.repo_map_structure.json`, `*_repo_map.md` |
 
-Matching follows gitignore's last-match-wins rule, so a negation in the target's root `.gitignore`, such as `!app.conf`, brings a default-excluded file back. Rules below the root can only exclude more: a negation in a nested `.gitignore` or in `.git/info/exclude` overrides only other nested rules, never the defaults or the root `.gitignore`. A rules line repo-map can't parse is skipped with a warning.
+The file patterns above match in any letter case, and the directory patterns as written. Matching follows gitignore's last-match-wins rule, so a negation in the target's root `.gitignore`, such as `!app.conf`, brings a default-excluded file back. Rules below the root can only exclude more: a negation in a nested `.gitignore` or in `.git/info/exclude` overrides only other nested rules, never the defaults or the root `.gitignore`. A rules line repo-map can't parse is skipped with a warning. So is a negation in a rules file that is a symbolic link, because Git doesn't read a linked `.gitignore`.
 
 ## Project structure
 
