@@ -78,15 +78,21 @@ _CSHARP_CONSTANT_PATTERN = re.compile(r"public\s+const\s+\w+\s+(\w+)\s*=")
 
 # Module specifiers reach the quoted string directly on a side-effect import
 # ("import './polyfills'") and through a "from" clause otherwise, including on
-# an "export … from" re-export. The trailing semicolon is optional.
+# an "export … from" re-export. A list of names wrapped over several lines
+# leaves the clause on its last one ("} from './x'"), after any names that line
+# holds. The trailing semicolon is optional.
 _MODULE_SPECIFIER = re.compile(
-    r"^\s*+(?:import|export)\s(?:\s*+|[^'\"]*?\sfrom\s++)['\"]([^'\"]+)['\"]"
+    r"^\s*+(?:(?:import|export)\s(?:\s*+|[^'\"]*?\sfrom\s++)"
+    r"|[\w$,\s]*+\}\s*+from\s*+)['\"]([^'\"]+)['\"]"
 )
 
 _IMPORT_PATTERNS = {
     "Java": re.compile(r"^\s*import\s+(?:static\s+)?([\w.]+\*?)\s*;?"),
     "JavaScript": _MODULE_SPECIFIER,
     "TypeScript": _MODULE_SPECIFIER,
+    "Vue": _MODULE_SPECIFIER,
+    "Svelte": _MODULE_SPECIFIER,
+    "Astro": _MODULE_SPECIFIER,
     "C#": re.compile(r"using\s+([\w\.]+);"),
     "PHP": re.compile(r"use\s+([\w\\]+);"),
 }
@@ -177,11 +183,21 @@ def _outline_python(source: str, path: str) -> SourceOutline:
                     for target in node.targets
                     if isinstance(target, ast.Name) and target.id.isupper()
                 )
+            case ast.AnnAssign(target=ast.Name(id=name), value=ast.expr()):
+                if name.isupper():
+                    outline.constants.append(name)
+
+    # An import can sit in a function, or under `if TYPE_CHECKING:` or `try:`,
+    # and repeat in several. Those at the top level come first.
+    imports: dict[str, None] = {}
+    for node in ast.walk(tree):
+        match node:
             case ast.Import():
-                outline.imports.extend(alias.name for alias in node.names)
+                imports.update((alias.name, None) for alias in node.names)
             case ast.ImportFrom():
                 module = node.module or ""
-                outline.imports.extend(f"{module}.{alias.name}" for alias in node.names)
+                imports.update((f"{module}.{alias.name}", None) for alias in node.names)
+    outline.imports.extend(imports)
     return outline
 
 

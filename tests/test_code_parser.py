@@ -337,6 +337,75 @@ import Default from "lodash";
     ]
 
 
+def test_typescript_imports_accept_names_wrapped_over_lines() -> None:
+    source = """import {
+  first,
+  second,
+} from "./names";
+import Default, {
+  type Third,
+} from './mixed'
+export {
+  fourth,
+}from "./reexport";
+import { fifth,
+  type Sixth as $sixth } from "./tail";
+const { from } = { from: "./not-an-import" };
+"""
+
+    assert get_imports(source, "TypeScript") == [
+        "./names",
+        "./mixed",
+        "./reexport",
+        "./tail",
+    ]
+
+
+@pytest.mark.parametrize("language", ["Vue", "Svelte", "Astro"])
+def test_component_files_report_their_script_imports(language) -> None:
+    source = """<script setup lang="ts">
+import Child from './Child.vue'
+</script>
+<template><p>import nothing from 'here'</p></template>
+"""
+
+    assert get_imports(source, language) == ["./Child.vue"]
+
+
+def test_python_imports_below_the_top_level_follow_those_at_it() -> None:
+    source = """from typing import TYPE_CHECKING
+try:
+    import tomllib
+except ImportError:
+    import tomli
+if TYPE_CHECKING:
+    from pkg.models import Order
+
+def main():
+    from pkg.app import App
+
+def other():
+    from pkg.app import App
+
+import os
+"""
+
+    assert get_imports(source, "Python") == [
+        "typing.TYPE_CHECKING",
+        "os",
+        "tomllib",
+        "pkg.models.Order",
+        "pkg.app.App",
+        "tomli",
+    ]
+
+
+def test_python_constants_include_annotated_assignments() -> None:
+    source = "LIMIT: int = 3\nDECLARED: int\nname: str = 'x'\nBOX.LID: int = 1\n"
+
+    assert get_structure(source, "Python") == ({}, [], ["LIMIT"])
+
+
 def test_javascript_imports_accept_omitted_semicolons() -> None:
     source = """import { format } from 'date-fns'
 import Default from "lodash"
@@ -752,7 +821,6 @@ def test_a_hostile_line_cannot_stall_the_parser(language: str, line: str) -> Non
     "source",
     [
         pytest.param("x = " + "-" * 60_000 + "1\n", id="parser-stack"),
-        pytest.param("x = a" + ".a" * 30_000 + "\n", id="recursion"),
         pytest.param('print "python 2"\n', id="syntax-error"),
     ],
 )
@@ -766,6 +834,13 @@ def test_python_that_cannot_be_parsed_is_one_warning_and_an_empty_outline(
     assert (outline.imports, outline.docstring) == ([], "")
     assert [record.levelname for record in caplog.records] == ["WARNING"]
     assert "src/odd.py" in caplog.text
+
+
+def test_python_nested_past_the_recursion_limit_is_outlined_without_raising() -> None:
+    """Python 3.15 parses this chain; earlier versions raise `RecursionError`."""
+    outline = outline_source("x = a" + ".a" * 30_000 + "\n", "Python", "odd.py")
+
+    assert (outline.functions, outline.constants, outline.imports) == ([], [], [])
 
 
 def test_warnings_about_the_analyzed_code_are_not_repeated(recwarn) -> None:
