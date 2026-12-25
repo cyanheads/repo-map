@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.17.0](changelog/0.17.x/0.17.0.md) — 2026-12-25 · 🛡️ Security
+
+Ignore rules are now matched as Git matches them, closing cases where ignored files were sent and a pattern that could stall the scan; many more source formats are analyzed
+
 ## [0.16.0](changelog/0.16.x/0.16.0.md) — 2026-12-21 · 🛡️ Security
 
 A hostile repository can no longer write through repo-map's output files, slip ignored files or base64-encoded keys into an upload, or stall a scan; the default model is now Claude Sonnet 5.6
