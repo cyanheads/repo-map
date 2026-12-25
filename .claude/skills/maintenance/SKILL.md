@@ -54,7 +54,6 @@ Investigate only packages repo-map imports or runs. Transitive bumps need no rea
 | `aiohttp` | `llm_service.py` | Session, timeout, and retry semantics on the OpenRouter client |
 | `certifi` | `llm_service.py` | Nothing in practice; releases refresh the CA bundle |
 | `pydantic`, `pydantic-settings` | `config.py` | Validation errors, `.env` loading, `SettingsConfigDict` options |
-| `pathspec` | `file_scanner.py` | `.gitignore` pattern matching |
 | `tqdm` | `cli_handler.py`, `logging_utils.py` | Progress bar and logging handler behavior |
 | `ruff` | lint and format gate | New rules or formatter changes |
 | `pyright` | type gate | New diagnostics |
