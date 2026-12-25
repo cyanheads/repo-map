@@ -32,7 +32,7 @@ Every item holds before anything is staged:
 - [ ] **Simplified**: run the `code-simplifier` skill first when the diff touches more than a line or two of `src/repo_map/`.
 - [ ] **Analysis contract**: if the diff changes `SYSTEM_PROMPT`, the message content `_build_messages()` assembles, the request payload in `request_completion()`, or the fields `_first_invalid_field()` validates, then `ANALYSIS_CONTRACT_VERSION` in `src/repo_map/llm_service.py` was bumped. Cached analyses are keyed on it, so a missed bump silently reuses answers to the old prompt.
 - [ ] **Live check**: a prompt or request change was run once against a small public fixture (a scratch directory of a few files written for the check, or a small public repository). Never send a private repository to OpenRouter as a test.
-- [ ] **Example output**: if the report format or the prompt changed, `examples/example.md` was regenerated. From the repo root, `uv run repo-map "$PWD" -y` writes `repo-map_repo_map.md`; replace the body of the outer four-backtick fence in `examples/example.md` with it, keeping the heading and fence lines. This spends real OpenRouter credit and is only ever run on this public repository.
+- [ ] **Example output**: if the report format or the prompt changed, `examples/example.md` was regenerated. From the repo root, `uv run repo-map "$PWD" -y` writes `repo-map_repo_map.md`; replace the body of the outer four-backtick fence in `examples/example.md` with it, keeping the heading and fence lines and updating the version and model named above the fence. This spends real OpenRouter credit and is only ever run on this public repository.
 - [ ] **Docs current**: `README.md`, `CLAUDE.md`, and `AGENTS.md` updated where the change made them wrong, and nowhere else.
 
 ## Steps

@@ -13,17 +13,18 @@
 
 repo-map walks a repository, sends each eligible file to an [OpenRouter](https://openrouter.ai/) model, and writes the results as a tree to `<repository>_repo_map.md`. Analyses are cached in SQLite, so the next run only re-sends files that changed.
 
-Each file gets a description, the one thing a contributor is most likely to get wrong, a maintenance flag, an architectural role, its critical dependencies, and a refactoring suggestion or security note when one applies. An entry from [`examples/example.md`](examples/example.md), which is repo-map run on itself:
+Each file gets a description, the one thing a contributor is most likely to get wrong, a maintenance flag, an architectural role, its critical dependencies, and a refactoring suggestion or security note when one applies. An entry from [`examples/example.md`](examples/example.md), which is repo-map run on itself with Claude Opus 5.6:
 
 ```text
-├── config.py (Python)
-│   ├── Description: Defines the pydantic-settings `Settings` class (OpenRouter API key, model name, `api_semaphore_limit`) and a module-level `settings` singleton built by `load_settings()`. Also holds the fixed OpenRouter URL, referer and app-name constants, and `ConfigurationError`.
-│   ├── Developer Consideration: `settings = load_settings()` runs at import time, so any module importing `repo_map.config` fails with `ConfigurationError` on bad env values. Also, `.env` is resolved against the current working directory, and the endpoint constants are deliberately kept off `Settings`; do not move them there.
+├── cache_manager.py (Python)
+│   ├── Description: Opens and migrates the per-repository SQLite cache of LLM analyses (`.repo-map-cache.db`). Provides load_cache(), a read-only in-memory load_cache_snapshot(), relative_cache_key() for portable row keys, prune_cache() for orphaned rows, and CacheError with a remedy message.
+│   ├── Developer Consideration: Rows must be keyed with relative_cache_key(), and prune_cache() must receive every scanned file's key in that same form; any row whose path is not in `scanned_keys` is permanently deleted, so absolute paths or a partial set discard valid cached analyses.
 │   ├── Maintenance Flag: Stable
-│   ├── Architectural Role: Configuration
+│   ├── Architectural Role: Persistence
+│   ├── Refactoring Suggestions: In _apply_schema(), build the CREATE TABLE statement from the same column mapping that drives the ALTER TABLE migration; ten columns are now declared twice, so a column added to only one list leaves the migration path incomplete or the two definitions inconsistent.
 │   ├── Critical Dependencies:
-│   ├──   - pydantic_settings: BaseSettings and SettingsConfigDict load fields from environment variables and the `.env` file.
-│   └──   - pydantic: Field enforces the ge=1 bound on api_semaphore_limit; ValidationError is translated into ConfigurationError.
+│   ├──   - sqlite3: Stores the cache, copies it into memory via backup(), and runs schema migrations.
+│   └──   - repo_map.untrusted: require_regular_file() rejects cache paths that are not regular files before opening.
 ```
 
 ## Getting started
