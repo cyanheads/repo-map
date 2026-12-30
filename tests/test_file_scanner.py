@@ -970,6 +970,21 @@ def test_summarize_repo_excludes_elixir_secret_configuration(tmp_path) -> None:
     assert sorted(_scan_files(tmp_path)) == ["config/prod.exs"]
 
 
+def test_summarize_repo_excludes_secrets_files_in_yaml_and_json(tmp_path) -> None:
+    """The names Dynaconf, Rails, Home Assistant, .NET, and Google clients use."""
+    excluded = [
+        ".secrets.yaml",
+        "config/secrets.yml",
+        "prod-secrets.yaml",
+        "secrets.json",
+        "credentials.json",
+    ]
+    retained = ["config/database.yml", "credentials.md", "secret.yaml", "secrets.py"]
+    _write_tree(tmp_path, dict.fromkeys([*excluded, *retained], "x\n"))
+
+    assert sorted(_scan_files(tmp_path)) == retained
+
+
 def test_a_default_file_exclusion_covers_every_letter_case(tmp_path) -> None:
     """A directory name counts as written: `Build/` can hold source."""
     excluded = ["PROD.ENV", ".Env", "App.CONF", "Secrets.toml", "x/Prod.Secret.exs"]

@@ -68,7 +68,7 @@ repo-map /path/to/repository [-y] [--dry-run] [--model MODEL] [--concurrency N]
 | `--model MODEL` | Override `OPENROUTER_MODEL_NAME` for this run |
 | `--concurrency N` | Override `API_SEMAPHORE_LIMIT` for this run |
 
-The exit status is 0 when every pending file was analyzed and the report was written. It is 1 when a file stays unanalyzed (the report is still written, and a rerun retries only those files), when OpenRouter rejects the key, the account's credit, or the model (the run stops at the first such error), or on any other error, and 130 on Ctrl-C, at the prompt or later.
+The exit status is 0 when every pending file was analyzed and the report was written, and also after `--dry-run` or a declined prompt. It is 1 when a file stays unanalyzed (the report is still written, and a rerun retries only those files), when OpenRouter rejects the key, the account's credit, or the model (the run stops at the first such error), or on any other error. It is 130 on Ctrl-C, at the prompt or later, and 141 when the program reading the output closes it early, as `| head` does.
 
 Log messages, progress, and the console tree go to stderr. Stdout carries only the confirmation prompt and the `--dry-run` listing, so the listing can be piped or redirected.
 
@@ -96,7 +96,7 @@ repo-map skips these paths by default, then applies the target's Git ignore rule
 | Caches and bytecode | `__pycache__/`, `*.pyc`, `*.pyo`, `*.pyd`, `.pytest_cache/`, `.mypy_cache/` |
 | Environments and dependencies | `.venv/`, `venv/`, `env/`, `node_modules/` |
 | Build output | `build/`, `dist/`, `*.egg-info/` |
-| Credential-bearing config | `*.env`, `*.envrc`, `*.tfvars`, `*.tfvars.json`, `*.tfstate`, `*.tfstate.*`, `*.ini`, `*.conf`, `*.cfg`, `*secrets.toml`, `credentials.toml`, `*.secret.exs` |
+| Credential-bearing config | `*.env`, `*.envrc`, `*.tfvars`, `*.tfvars.json`, `*.tfstate`, `*.tfstate.*`, `*.ini`, `*.conf`, `*.cfg`, `*secrets.toml`, `*secrets.yaml`, `*secrets.yml`, `*secrets.json`, `credentials.toml`, `credentials.json`, `*.secret.exs` |
 | Databases and logs | `*.db`, `*.sqlite3`, `*.log` |
 | Local noise and repo-map output | `.DS_Store`, `.repo-map-cache.db`, `.repo_map_structure.json`, `*_repo_map.md` |
 
