@@ -45,15 +45,18 @@ def _valid_payload(**overrides) -> dict:
     return payload
 
 
-def _analysis_target(tmp_path) -> dict:
+def _analysis_target(
+    tmp_path, name: str = "module.py", text: str = "VALUE = 1\n"
+) -> dict:
     """Write a real module and describe it the way the scanner would."""
-    source = tmp_path / "module.py"
-    source.write_text("VALUE = 1\n", encoding="utf-8")
+    source = tmp_path / name
+    source.write_text(text, encoding="utf-8")
     snapshot = load_source_snapshot(str(source), "Python")
     assert snapshot is not None
     return {
         "path": str(source),
-        "name": "module.py",
+        "rel_path": name,
+        "name": name,
         "level": 0,
         "type": "file",
         "language": "Python",
@@ -202,12 +205,17 @@ def sleeps(monkeypatch) -> list[float]:
 
 
 def _carry(carrier: str, body: dict) -> _Reply:
-    """Deliver an error body by its HTTP status, or inside a 200 response."""
-    status = body["error"]["code"] if carrier == "status" else 200
-    return _Reply(status, body)
+    """Deliver an error body by its HTTP status, inside a 200, or on a 200's choice."""
+    if carrier == "status":
+        return _Reply(body["error"]["code"], body)
+    if carrier == "choice":
+        message = {"role": "assistant", "content": '{"description": "Cut off he'}
+        choice = {"message": message, "finish_reason": "error", **body}
+        return _Reply(200, {"choices": [choice]})
+    return _Reply(200, body)
 
 
-CARRIERS = ("status", "body")
+CARRIERS = ("status", "body", "choice")
 
 
 def test_parse_llm_response_normalizes_closed_fields() -> None:
@@ -401,6 +409,7 @@ def _directory(path: str, level: int) -> dict:
 def _file(path: str, level: int, **fields) -> dict:
     return {
         "path": path,
+        "rel_path": path.removeprefix("/repo/"),
         "name": path.rsplit("/", 1)[-1],
         "level": level,
         "type": "file",
@@ -452,15 +461,7 @@ def test_every_file_in_a_run_shares_one_cacheable_system_prefix(
 ) -> None:
     """The prefix ignores the target and mid-run description updates."""
     first = _analysis_target(tmp_path)
-    (tmp_path / "other.py").write_text("OTHER = 2\n", encoding="utf-8")
-    other = load_source_snapshot(str(tmp_path / "other.py"), "Python")
-    assert other is not None
-    second = {
-        **first,
-        "path": str(tmp_path / "other.py"),
-        "name": "other.py",
-        "hash": other.sha256,
-    }
+    second = _analysis_target(tmp_path, "other.py", "OTHER = 2\n")
     structure = [first, second]
     requests = []
 
@@ -541,12 +542,12 @@ def test_an_import_names_the_nearest_file_its_longest_matching_prefix_ends() -> 
 NOTES_FOR_HOSTILE_IMPORTS = """
 from repo_map.llm_service import _build_user_prompt
 files = [
-    {"type": "file", "path": f"/r/d{n}/a.js", "name": "a.js", "level": 1}
+    {"type": "file", "rel_path": f"d{n}/a.js", "name": "a.js", "level": 1}
     for n in range(5_000)
 ]
 target = {
     **files[0],
-    "path": "/r/d0/main.js",
+    "rel_path": "d0/main.js",
     "imports": [*(f"b/{n}" for n in range(4_000)), *(f"a/{n}" for n in range(4_000))],
 }
 print(_build_user_prompt([*files, target], target, "").count("(imported)"))
@@ -934,15 +935,7 @@ def test_every_request_in_a_run_posts_the_one_resolved_strict_format(
 ) -> None:
     """One lookup per run; its format is posted unchanged on every request -- issue #36."""
     first = _analysis_target(tmp_path)
-    (tmp_path / "other.py").write_text("OTHER = 2\n", encoding="utf-8")
-    other = load_source_snapshot(str(tmp_path / "other.py"), "Python")
-    assert other is not None
-    second = {
-        **first,
-        "path": str(tmp_path / "other.py"),
-        "name": "other.py",
-        "hash": other.sha256,
-    }
+    second = _analysis_target(tmp_path, "other.py", "OTHER = 2\n")
     server = _FakeOpenRouter(
         monkeypatch,
         gets=[_Reply(200, _endpoints(["structured_outputs"]))],
@@ -1028,15 +1021,7 @@ def test_a_request_is_built_only_once_a_slot_is_free(tmp_path, monkeypatch) -> N
     """So the notes in a later request can carry an analysis this run completed."""
     monkeypatch.setattr(llm_module, "rate_limiter", APIRateLimiter(1))
     first = _analysis_target(tmp_path)
-    (tmp_path / "other.py").write_text("OTHER = 2\n", encoding="utf-8")
-    other = load_source_snapshot(str(tmp_path / "other.py"), "Python")
-    assert other is not None
-    second = {
-        **first,
-        "path": str(tmp_path / "other.py"),
-        "name": "other.py",
-        "hash": other.sha256,
-    }
+    second = _analysis_target(tmp_path, "other.py", "OTHER = 2\n")
     server = _FakeOpenRouter(
         monkeypatch,
         posts=[
@@ -1086,6 +1071,68 @@ def test_a_429_waits_its_retry_after_header_or_five_seconds(
     assert outcome is AnalysisOutcome.SUCCESS
     assert len(server.posted) == 2
     assert sleeps == [expected_delay]
+
+
+#: The clock the rate-limit reset tests run at, in seconds since the epoch.
+NOW = 1_800_000_000
+
+
+@pytest.mark.parametrize(
+    ("headers", "expected_delay"),
+    [
+        pytest.param({"X-RateLimit-Reset": "1800000041500"}, 42, id="reset-ahead"),
+        pytest.param({"X-RateLimit-Reset": "1799999999000"}, 5, id="reset-passed"),
+        pytest.param({"X-RateLimit-Reset": "58s"}, 5, id="reset-not-a-time"),
+        pytest.param(
+            {"Retry-After": "3", "X-RateLimit-Reset": "1800000041500"},
+            3,
+            id="retry-after-wins",
+        ),
+        pytest.param({"Retry-After": "120"}, 120, id="longest-wait-honored"),
+    ],
+)
+def test_a_429_waits_until_its_rate_limit_resets(
+    tmp_path, monkeypatch, sleeps, headers, expected_delay
+) -> None:
+    """Free-model and new-account limits send only the time they reset."""
+    monkeypatch.setattr(llm_module.time, "time", lambda: NOW)
+    file_data = _analysis_target(tmp_path)
+    limited = _Reply(429, _error_body(429, "Rate limit exceeded"), headers=headers)
+    _FakeOpenRouter(monkeypatch, posts=[limited, _Reply(200, _completion())])
+
+    outcome = asyncio.run(
+        get_llm_descriptions([file_data], file_data, "test-model", JSON_OBJECT)
+    )
+
+    assert outcome is AnalysisOutcome.SUCCESS
+    assert sleeps == [expected_delay]
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        pytest.param({"Retry-After": "3600"}, id="retry-after"),
+        pytest.param({"X-RateLimit-Reset": "1800003600000"}, id="reset"),
+    ],
+)
+def test_a_wait_past_the_limit_fails_the_file_instead_of_stalling_the_run(
+    tmp_path, monkeypatch, sleeps, caplog, headers
+) -> None:
+    monkeypatch.setattr(llm_module.time, "time", lambda: NOW)
+    file_data = _analysis_target(tmp_path)
+    limited = _Reply(429, _error_body(429, "Daily limit reached"), headers=headers)
+    server = _FakeOpenRouter(monkeypatch, posts=[limited])
+
+    outcome = asyncio.run(
+        get_llm_descriptions([file_data], file_data, "test-model", JSON_OBJECT)
+    )
+
+    assert outcome is AnalysisOutcome.FAILURE
+    assert len(server.posted) == 1
+    assert sleeps == []
+    (record,) = caplog.records
+    assert "Daily limit reached" in record.getMessage()
+    assert "3600 seconds" in record.getMessage()
 
 
 def test_transport_errors_back_off_only_between_attempts(
@@ -1494,20 +1541,7 @@ def test_a_private_key_never_reaches_openrouter_even_with_a_matching_hash(
 def test_get_llm_descriptions_returns_failure_for_invalid_results(
     tmp_path, monkeypatch, sleeps, response
 ) -> None:
-    source = tmp_path / "module.py"
-    source.write_text("VALUE = 1\n", encoding="utf-8")
-    snapshot = load_source_snapshot(str(source), "Python")
-    assert snapshot is not None
-    file_data = {
-        "path": str(source),
-        "name": "module.py",
-        "level": 0,
-        "type": "file",
-        "language": "Python",
-        "imports": [],
-        "functions": [],
-        "hash": snapshot.sha256,
-    }
+    file_data = _analysis_target(tmp_path)
 
     async def fake_call(*args, **kwargs):
         return response

@@ -17,6 +17,7 @@ def test_analysis_prompt_includes_target_source(tmp_path) -> None:
     source_path.write_text(source, encoding="utf-8")
     file_data = {
         "path": str(source_path),
+        "rel_path": "module.py",
         "name": "module.py",
         "level": 0,
         "type": "file",
