@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.17.1](changelog/0.17.x/0.17.1.md) — 2026-12-30 · 🛡️ Security
+
+YAML and JSON secrets files are no longer sent by default; mid-reply OpenRouter errors and rate-limit reset times are honored, and closing the output pipe exits quietly
+
 ## [0.17.0](changelog/0.17.x/0.17.0.md) — 2026-12-25 · 🛡️ Security
 
 Ignore rules are now matched as Git matches them, closing cases where ignored files were sent and a pattern that could stall the scan; many more source formats are analyzed
