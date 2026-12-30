@@ -1694,6 +1694,33 @@ def test_dry_run_keeps_log_records_off_the_listing(tmp_path) -> None:
     assert "k.py: its source contains a private key header" in result.stderr
 
 
+@pytest.mark.parametrize("files", [1, 200], ids=["flushed-at-exit", "mid-listing"])
+def test_a_reader_that_closes_the_listing_early_ends_the_run_quietly(
+    tmp_path, files
+) -> None:
+    """`--dry-run . | head` is not an error, whether the pipe breaks early or late."""
+    repository = tmp_path / "repo"
+    for number in range(files):
+        _write(repository / f"{'x' * 100}{number}.py", 6)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    read_end, write_end = os.pipe()
+    os.close(read_end)
+    try:
+        result = subprocess.run(
+            [*_console_script(), str(repository), "--dry-run"],
+            stdout=write_end,
+            stderr=subprocess.PIPE,
+            text=True,
+            cwd=str(scratch),
+        )
+    finally:
+        os.close(write_end)
+
+    assert result.returncode == 141, result.stderr
+    assert result.stderr == ""
+
+
 def test_a_real_run_writes_nothing_to_stdout(tmp_path, monkeypatch, capsys) -> None:
     _write(tmp_path / "mod.py", 10)
     _record_requests(monkeypatch)
