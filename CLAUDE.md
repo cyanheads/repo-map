@@ -1,5 +1,11 @@
 # repo-map
 
+**Visibility:** public
+**GitHub Issues:** yes — run `gh issue list` before starting; file what you don't fix
+**Releases:** yes — version bump, dated changelog, annotated tag, GitHub Release
+**Gate:** `make check`
+**Ships to:** PyPI, on release
+
 Python CLI, published on PyPI as `repo-map`, that walks a repository, sends each eligible file to an OpenRouter model, and writes the analyses as a Markdown tree to `<repository>_repo_map.md`. Analyses are cached in SQLite inside the analyzed repository, so a rerun only sends files that changed.
 
 **Orientation:** this file is the behavioral layer for agents. `README.md` has install, configuration, the upload rules, and the default exclusions. `AGENTS.md` is a symlink to this file. Project workflows are skills in `.claude/skills/`, and `.agents/skills` links to the same tree.
